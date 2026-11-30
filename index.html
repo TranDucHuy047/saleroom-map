@@ -188,6 +188,7 @@
         </div>
         <div class="drawer-head-actions">
           <button id="sortNearBtn" class="mini-pill-btn hidden" type="button">📍 Gần nhất</button>
+          <button id="switchSourceBtn" class="mini-pill-btn hidden" type="button">🔄 Đổi Kho</button>
           <button id="lockPinBtn" class="mini-pill-btn hidden" type="button">🔒 Đổi PIN</button>
           <button id="closeDrawerBtn" class="close-circle-btn" type="button" aria-label="Đóng danh sách">✕</button>
         </div>
@@ -206,11 +207,48 @@
       </div>
     </div>
 
+    <!-- Màn hình kết nối Kho Phòng riêng cho từng người dùng -->
+    <div id="connectOverlay" class="pin-overlay hidden">
+      <div class="pin-card connect-card">
+        <div class="pin-icon">🗺️</div>
+        <h2>Kết nối Kho Phòng Của Bạn</h2>
+        <p class="connect-sub">Mỗi người dùng có kho phòng riêng biệt. Chọn 1 cách bên dưới để lưu vĩnh viễn vào điện thoại:</p>
+
+        <div class="connect-block">
+          <div class="connect-block-title">1. Nạp file Kho Phòng (.saleroom.json)</div>
+          <p class="connect-block-desc">Xuất từ phần mềm trên máy tính của bạn rồi gửi qua Zalo:</p>
+          <button id="importPackBtn" type="button" class="pin-submit-btn connect-primary-btn">📂 Chọn file Kho Phòng</button>
+          <input id="importPackInput" type="file" accept=".json,.saleroom,application/json" class="hidden" />
+        </div>
+
+        <div class="connect-divider"><span>hoặc</span></div>
+
+        <div class="connect-block">
+          <div class="connect-block-title">2. Hút trực tiếp từ Link đồng bộ PC</div>
+          <input id="syncServerInput" type="url" class="connect-input" placeholder="Dán link đồng bộ HTTPS từ PC (vd: https://xxxx.lhr.life)" autocomplete="off" />
+          <button id="syncFromPcBtn" type="button" class="connect-sec-btn">🔗 Đồng bộ từ Máy tính</button>
+        </div>
+
+        <div class="connect-divider"><span>hoặc</span></div>
+
+        <div class="connect-block">
+          <div class="connect-block-title">3. Nhập Mã Kho Cloud riêng</div>
+          <input id="workspaceIdInput" type="text" class="connect-input" placeholder="Mã Kho Cloud (vd: kho-a1b2c3)" autocomplete="off" />
+          <input id="connectPinInput" type="password" inputmode="numeric" class="connect-input" placeholder="Mã PIN mở khóa" autocomplete="off" />
+          <button id="connectCloudBtn" type="button" class="connect-sec-btn">☁️ Mở Kho Cloud</button>
+        </div>
+
+        <div id="connectError" class="pin-error hidden"></div>
+        <button id="cancelConnectBtn" type="button" class="pin-link-btn hidden">Đóng (giữ kho hiện tại)</button>
+      </div>
+    </div>
+
     <!-- Màn hình khóa PIN (chỉ hiện nếu bật PIN / Cloud AES-256) -->
     <div id="pinOverlay" class="pin-overlay hidden">
       <div class="pin-card">
         <div class="pin-icon">🔐</div>
         <h2>Kho Phòng Sale Nội Bộ</h2>
+        <div id="pinWorkspaceTag" class="pin-ws-tag hidden"></div>
         <p id="pinDesc">Dữ liệu số nhà &amp; SĐT chủ nhà được mã hóa AES-256. Chỉ cần nhập mã PIN 1 lần đầu, điện thoại sẽ tự lưu cho các lần mở sau.</p>
         <form id="pinForm">
           <input
@@ -223,6 +261,7 @@
           <div id="pinError" class="pin-error hidden">Mã PIN chưa đúng, vui lòng thử lại.</div>
           <button type="submit" class="pin-submit-btn">Mở Bản đồ</button>
         </form>
+        <button id="pinSwitchSourceBtn" type="button" class="pin-link-btn hidden">Đổi Mã Kho / Nạp dữ liệu khác</button>
       </div>
     </div>
 

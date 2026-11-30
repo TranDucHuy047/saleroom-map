@@ -3,9 +3,12 @@
 
   const LOCAL_BRIDGE_BASE = "http://127.0.0.1:18766";
   const PIN_STORAGE_KEY = "salemap_saved_pin_v1";
-  const CLOUD_CACHE_KEY = "salemap_cloud_enc_v1";
+  const WORKSPACE_STORAGE_KEY = "salemap_workspace_id_v1";
   const MOBILE_EDITS_KEY = "salemap_mobile_edits_v1";
   const INSTALL_DISMISS_KEY = "salemap_install_dismissed";
+  const VAULT_DB_NAME = "salemap_vault_v1";
+  const VAULT_STORE = "kv";
+  const _vaultMemFallback = new Map();
 
   function safeStorageGet(store, key) {
     try {
@@ -22,18 +25,47 @@
     } catch (_e) {}
   }
 
-  function resolveInitialPin() {
+  function _readParamBoth(name) {
     try {
-      const qPin = new URLSearchParams(window.location.search).get("pin");
-      if (qPin && qPin.trim()) return qPin.trim();
+      const q = new URLSearchParams(window.location.search).get(name);
+      if (q && q.trim()) return q.trim();
       const hRaw = String(window.location.hash || "").replace(/^#/, "");
-      const hPin = new URLSearchParams(hRaw).get("pin");
-      if (hPin && hPin.trim()) return hPin.trim();
+      const h = new URLSearchParams(hRaw).get(name);
+      if (h && h.trim()) return h.trim();
     } catch (_e) {}
+    return "";
+  }
+
+  function resolveInitialPin() {
+    const paramPin = _readParamBoth("pin");
+    if (paramPin) return paramPin;
     return safeStorageGet(localStorage, PIN_STORAGE_KEY) || safeStorageGet(sessionStorage, "sale_map_pin") || "";
   }
 
+  function resolveInitialWorkspaceState() {
+    const urlKho = _readParamBoth("kho").toLowerCase();
+    const urlSync = _readParamBoth("sync");
+    if (urlKho) {
+      safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, urlKho);
+    }
+    if (urlKho || urlSync) {
+      try {
+        const u = new URL(window.location.href);
+        if (urlSync) {
+          u.searchParams.delete("sync");
+          window.history.replaceState({}, "", u.toString());
+        }
+      } catch (_e) {}
+    }
+    return {
+      workspaceId: urlKho || safeStorageGet(localStorage, WORKSPACE_STORAGE_KEY).toLowerCase(),
+      preferCloudWorkspace: Boolean(urlKho),
+      pendingSyncUrl: urlSync
+    };
+  }
+
   const IS_CLOUD_HOST = /\.(github\.io|pages\.dev|netlify\.app|vercel\.app)$/i.test(window.location.hostname || "");
+  const _initWs = resolveInitialWorkspaceState();
 
   const STATE = {
     rooms: [],
@@ -49,6 +81,9 @@
     userLoc: null,
     pin: resolveInitialPin(),
     pinAttempted: false,
+    workspaceId: _initWs.workspaceId,
+    preferCloudWorkspace: _initWs.preferCloudWorkspace,
+    pendingSyncUrl: _initWs.pendingSyncUrl,
     isStandalone: Boolean(window.__STANDALONE_DATA__),
     isCloudMode: Boolean(window.__CLOUD_MODE__) || IS_CLOUD_HOST,
     isFileProtocol: window.location.protocol === "file:",
@@ -308,10 +343,129 @@
     safeStorageSet(localStorage, MOBILE_EDITS_KEY, JSON.stringify(all));
   }
 
+  function openVaultDb() {
+    return new Promise((resolve, reject) => {
+      if (!window.indexedDB) {
+        reject(new Error("IndexedDB unsupported"));
+        return;
+      }
+      const req = window.indexedDB.open(VAULT_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(VAULT_STORE)) {
+          db.createObjectStore(VAULT_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+    });
+  }
+
+  async function vaultGet(key) {
+    try {
+      const db = await openVaultDb();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(VAULT_STORE, "readonly");
+        const req = tx.objectStore(VAULT_STORE).get(key);
+        req.onsuccess = () => resolve(req.result === undefined ? null : req.result);
+        req.onerror = () => resolve(_vaultMemFallback.get(key) || null);
+      });
+    } catch (_e) {
+      return _vaultMemFallback.get(key) || null;
+    }
+  }
+
+  async function vaultSet(key, val) {
+    _vaultMemFallback.set(key, val);
+    try {
+      const db = await openVaultDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(VAULT_STORE, "readwrite");
+        tx.objectStore(VAULT_STORE).put(val, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      });
+    } catch (_e) {}
+  }
+
+  async function importSaleroomPackObject(packObj, sourceLabel = "File cục bộ") {
+    if (!packObj || Number(packObj.saleroom_pack) !== 1) {
+      throw new Error("Tệp hoặc dữ liệu không đúng định dạng Kho Phòng (.saleroom.json)");
+    }
+    if (packObj.encrypted && !packObj.envelope) {
+      throw new Error("Gói dữ liệu thiếu phần mã hóa.");
+    }
+    if (!packObj.encrypted && !packObj.payload) {
+      throw new Error("Gói dữ liệu phòng bị trống.");
+    }
+    await vaultSet("active_bundle", {
+      mode: "imported",
+      encrypted: Boolean(packObj.encrypted),
+      envelope: packObj.envelope || null,
+      payload: packObj.payload || null,
+      syncedAt: String(packObj.synced_at || ""),
+      ownerHint: String(packObj.owner_hint || ""),
+      sourceLabel: String(sourceLabel || "")
+    });
+    STATE.workspaceId = "";
+    STATE.preferCloudWorkspace = false;
+    safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, "");
+    await loadData(true);
+  }
+
+  async function syncFromPcUrl(rawUrl) {
+    let clean = String(rawUrl || "").trim().replace(/\/+$/, "");
+    if (!clean) throw new Error("Vui lòng nhập Link HTTPS đồng bộ từ phần mềm PC.");
+    if (!/^https?:\/\//i.test(clean)) clean = `https://${clean}`;
+    const res = await apiFetch(
+      `${clean}/api/export_pack`,
+      { headers: { "Bypass-Tunnel-Reminder": "true" } },
+      18000
+    );
+    if (!res.ok) {
+      throw new Error(`Máy tính chưa bật Link đồng bộ hoặc lỗi HTTP ${res.status}`);
+    }
+    const packObj = await res.json();
+    await importSaleroomPackObject(packObj, clean);
+    showToast(`✅ Đã đồng bộ ${packObj.room_count || 0} phòng vào bộ nhớ điện thoại!`, 3200);
+  }
+
+  function showConnectOverlay(errorMsg = "") {
+    el("pinOverlay").classList.add("hidden");
+    const errEl = el("connectError");
+    if (errorMsg) {
+      errEl.textContent = errorMsg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+    if (STATE.workspaceId) el("workspaceIdInput").value = STATE.workspaceId;
+    el("cancelConnectBtn").classList.toggle("hidden", STATE.rooms.length === 0);
+    el("connectOverlay").classList.remove("hidden");
+  }
+
+  function showPinOverlayForCloud(tagLabel, showError) {
+    el("connectOverlay").classList.add("hidden");
+    const tagEl = el("pinWorkspaceTag");
+    if (tagEl) {
+      tagEl.textContent = tagLabel || "";
+      tagEl.classList.toggle("hidden", !tagLabel);
+    }
+    const swBtn = el("pinSwitchSourceBtn");
+    if (swBtn) swBtn.classList.toggle("hidden", !STATE.isCloudMode);
+    el("pinError").classList.toggle("hidden", !showError);
+    el("pinOverlay").classList.remove("hidden");
+    updateLockPinButtonVisibility();
+  }
+
   function updateLockPinButtonVisibility() {
     const lockBtn = el("lockPinBtn");
     if (lockBtn) {
       lockBtn.classList.toggle("hidden", !(STATE.isCloudMode || STATE.pin));
+    }
+    const switchBtn = el("switchSourceBtn");
+    if (switchBtn) {
+      switchBtn.classList.toggle("hidden", !STATE.isCloudMode);
     }
   }
 
@@ -322,70 +476,133 @@
       return;
     }
 
-    // Tầng 2: Chế độ Cloud PWA (GitHub Pages / HTTPS) — giải mã AES-256 bằng PIN
+    // Tầng 2: Chế độ Mobile PWA đa người dùng (IndexedDB riêng theo từng điện thoại / Mã Kho riêng)
     if (STATE.isCloudMode) {
-      let rawText = "";
-      let fromOfflineCache = false;
-      try {
-        const res = await apiFetch(`./data/rooms.enc.json?t=${Date.now()}`, {}, 7000);
-        if (res.ok) {
-          rawText = await res.text();
-          safeStorageSet(localStorage, CLOUD_CACHE_KEY, rawText);
-        }
-      } catch (_netErr) {
-        // Sẽ đọc bản cache khi mất sóng 4G
-      }
-
-      if (!rawText) {
-        rawText = safeStorageGet(localStorage, CLOUD_CACHE_KEY);
-        fromOfflineCache = Boolean(rawText);
-      }
-
-      if (!rawText) {
-        showToast("Không tải được dữ liệu kho phòng (hãy kiểm tra mạng hoặc Đồng bộ lại trên PC)");
-        return;
-      }
-
-      let envelope = null;
-      try {
-        envelope = JSON.parse(rawText);
-      } catch (_parseErr) {
-        showToast("Dữ liệu kho phòng Cloud bị lỗi định dạng");
-        return;
-      }
-
-      if (!STATE.pin) {
-        el("pinError").classList.add("hidden");
-        el("pinOverlay").classList.remove("hidden");
-        updateLockPinButtonVisibility();
-        return;
-      }
-
-      try {
-        const decrypted = await decryptCloudEnvelope(envelope, STATE.pin);
-        if (decrypted && decrypted.ok) {
-          STATE.usingSnapshot = false;
-          STATE.pinAttempted = false;
-          safeStorageSet(localStorage, PIN_STORAGE_KEY, STATE.pin);
-          safeStorageSet(sessionStorage, "sale_map_pin", STATE.pin);
-          el("pinError").classList.add("hidden");
-          el("pinOverlay").classList.add("hidden");
-          applyPayload(decrypted, fitToPins);
-          updateLockPinButtonVisibility();
-          if (fromOfflineCache) {
-            showToast("📶 Đang chạy Offline với dữ liệu đã lưu trên điện thoại", 2600);
-          }
+      if (STATE.pendingSyncUrl) {
+        const syncTarget = STATE.pendingSyncUrl;
+        STATE.pendingSyncUrl = "";
+        try {
+          await syncFromPcUrl(syncTarget);
+          return;
+        } catch (syncErr) {
+          showConnectOverlay(String(syncErr && syncErr.message ? syncErr.message : "Không hút được dữ liệu từ link PC."));
           return;
         }
-      } catch (_decErr) {
-        STATE.pin = "";
-        safeStorageSet(localStorage, PIN_STORAGE_KEY, "");
-        safeStorageSet(sessionStorage, "sale_map_pin", "");
-        el("pinError").classList.toggle("hidden", !STATE.pinAttempted);
-        el("pinOverlay").classList.remove("hidden");
-        updateLockPinButtonVisibility();
-        return;
       }
+
+      const savedBundle = await vaultGet("active_bundle");
+      const wid = String(STATE.workspaceId || "").trim().toLowerCase();
+
+      // Nhánh A: Điện thoại đang giữ Gói Kho Phòng đã nạp (.saleroom.json hoặc Đồng bộ từ PC)
+      if (savedBundle && savedBundle.mode === "imported" && !STATE.preferCloudWorkspace) {
+        el("connectOverlay").classList.add("hidden");
+        if (!savedBundle.encrypted && savedBundle.payload) {
+          el("pinOverlay").classList.add("hidden");
+          applyPayload(savedBundle.payload, fitToPins);
+          return;
+        }
+        if (savedBundle.encrypted && savedBundle.envelope) {
+          const label = savedBundle.ownerHint
+            ? `Kho riêng: ${savedBundle.ownerHint}`
+            : "Kho dữ liệu trên điện thoại";
+          if (!STATE.pin) {
+            showPinOverlayForCloud(label, false);
+            return;
+          }
+          try {
+            const decrypted = await decryptCloudEnvelope(savedBundle.envelope, STATE.pin);
+            if (decrypted && decrypted.ok) {
+              STATE.usingSnapshot = false;
+              STATE.pinAttempted = false;
+              safeStorageSet(localStorage, PIN_STORAGE_KEY, STATE.pin);
+              safeStorageSet(sessionStorage, "sale_map_pin", STATE.pin);
+              el("pinError").classList.add("hidden");
+              el("pinOverlay").classList.add("hidden");
+              applyPayload(decrypted, fitToPins);
+              updateLockPinButtonVisibility();
+              return;
+            }
+          } catch (_decErr) {
+            STATE.pin = "";
+            safeStorageSet(localStorage, PIN_STORAGE_KEY, "");
+            safeStorageSet(sessionStorage, "sale_map_pin", "");
+            showPinOverlayForCloud(label, STATE.pinAttempted);
+            return;
+          }
+        }
+      }
+
+      // Nhánh B: Điện thoại đang gắn Mã Kho Cloud riêng (`?kho=...`)
+      if (wid) {
+        let envelope = null;
+        let notFound = false;
+        let fromOfflineCache = false;
+        try {
+          const res = await apiFetch(`./workspaces/${encodeURIComponent(wid)}/rooms.enc.json?t=${Date.now()}`, {}, 7000);
+          if (res.status === 404) {
+            notFound = true;
+          } else if (res.ok) {
+            envelope = await res.json();
+            await vaultSet(`cloud_cache_${wid}`, envelope);
+          }
+        } catch (_netErr) {
+          // Mất sóng 4G -> đọc từ IndexedDB
+        }
+
+        if (!envelope && !notFound) {
+          envelope = await vaultGet(`cloud_cache_${wid}`);
+          fromOfflineCache = Boolean(envelope);
+        }
+
+        if (notFound) {
+          STATE.workspaceId = "";
+          STATE.preferCloudWorkspace = false;
+          safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, "");
+          showConnectOverlay(`Không tìm thấy Mã Kho '${wid}'. Hãy kiểm tra lại Mã Kho hoặc nạp file .saleroom.json.`);
+          return;
+        }
+
+        if (!envelope) {
+          showConnectOverlay(`Chưa tải được dữ liệu của Mã Kho '${wid}'. Hãy kiểm tra mạng 4G và thử lại.`);
+          return;
+        }
+
+        if (!STATE.pin) {
+          showPinOverlayForCloud(`Mã Kho: ${wid}`, false);
+          return;
+        }
+
+        try {
+          const decrypted = await decryptCloudEnvelope(envelope, STATE.pin);
+          if (decrypted && decrypted.ok) {
+            STATE.usingSnapshot = false;
+            STATE.pinAttempted = false;
+            safeStorageSet(localStorage, PIN_STORAGE_KEY, STATE.pin);
+            safeStorageSet(sessionStorage, "sale_map_pin", STATE.pin);
+            safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, wid);
+            await vaultSet("active_bundle", null);
+            el("connectOverlay").classList.add("hidden");
+            el("pinError").classList.add("hidden");
+            el("pinOverlay").classList.add("hidden");
+            applyPayload(decrypted, fitToPins);
+            updateLockPinButtonVisibility();
+            if (fromOfflineCache) {
+              showToast(`📶 Đang chạy Offline (Mã Kho ${wid})`, 2500);
+            }
+            return;
+          }
+        } catch (_decErr) {
+          STATE.pin = "";
+          safeStorageSet(localStorage, PIN_STORAGE_KEY, "");
+          safeStorageSet(sessionStorage, "sale_map_pin", "");
+          showPinOverlayForCloud(`Mã Kho: ${wid}`, STATE.pinAttempted);
+          return;
+        }
+      }
+
+      // Nhánh C: Người dùng mới hoàn toàn (chưa có Mã Kho & chưa nạp gói nào) -> hiện màn Kết nối (0 phòng)
+      showConnectOverlay("");
+      return;
     }
 
     // Tầng 3: Kết nối máy chủ SaleMapServer (http:// / https:// hoặc thử nối 127.0.0.1:18766 khi mở file://)
@@ -1211,6 +1428,88 @@
         el("pinError").classList.add("hidden");
         el("pinOverlay").classList.remove("hidden");
         el("pinInput").focus();
+      });
+    }
+
+    const switchBtn = el("switchSourceBtn");
+    const pinSwitchBtn = el("pinSwitchSourceBtn");
+    if (switchBtn) {
+      switchBtn.addEventListener("click", () => {
+        el("listDrawer").classList.add("hidden");
+        showConnectOverlay("");
+      });
+    }
+    if (pinSwitchBtn) {
+      pinSwitchBtn.addEventListener("click", () => {
+        showConnectOverlay("");
+      });
+    }
+
+    const importBtn = el("importPackBtn");
+    const importInput = el("importPackInput");
+    if (importBtn && importInput) {
+      importBtn.addEventListener("click", () => importInput.click());
+      importInput.addEventListener("change", () => {
+        const file = importInput.files && importInput.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const parsed = JSON.parse(String(reader.result || "{}"));
+            await importSaleroomPackObject(parsed, file.name);
+            showToast(`✅ Đã nạp ${parsed.room_count || 0} phòng từ '${file.name}'!`, 3000);
+          } catch (err) {
+            showConnectOverlay(String(err && err.message ? err.message : "File không hợp lệ"));
+          } finally {
+            importInput.value = "";
+          }
+        };
+        reader.readAsText(file, "utf-8");
+      });
+    }
+
+    const syncPcBtn = el("syncFromPcBtn");
+    if (syncPcBtn) {
+      syncPcBtn.addEventListener("click", async () => {
+        const raw = el("syncServerInput").value.trim();
+        syncPcBtn.disabled = true;
+        syncPcBtn.textContent = "⏳ Đang đồng bộ...";
+        try {
+          await syncFromPcUrl(raw);
+        } catch (err) {
+          showConnectOverlay(String(err && err.message ? err.message : "Không đồng bộ được từ PC."));
+        } finally {
+          syncPcBtn.disabled = false;
+          syncPcBtn.textContent = "🔗 Đồng bộ từ Máy tính";
+        }
+      });
+    }
+
+    const connectCloudBtn = el("connectCloudBtn");
+    if (connectCloudBtn) {
+      connectCloudBtn.addEventListener("click", async () => {
+        const wid = el("workspaceIdInput").value.trim().toLowerCase();
+        const pin = el("connectPinInput").value.trim();
+        if (!wid) {
+          showConnectOverlay("Vui lòng nhập Mã Kho Cloud (vd: kho-a1b2c3).");
+          return;
+        }
+        STATE.workspaceId = wid;
+        STATE.preferCloudWorkspace = true;
+        safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, wid);
+        if (pin) {
+          STATE.pin = pin;
+          STATE.pinAttempted = true;
+          safeStorageSet(sessionStorage, "sale_map_pin", pin);
+        }
+        await loadData(true);
+      });
+    }
+
+    const cancelConnectBtn = el("cancelConnectBtn");
+    if (cancelConnectBtn) {
+      cancelConnectBtn.addEventListener("click", () => {
+        el("connectOverlay").classList.add("hidden");
       });
     }
 

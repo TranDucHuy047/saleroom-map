@@ -1,4 +1,4 @@
-const CACHE_NAME = "salemap-pwa-v3";
+const CACHE_NAME = "salemap-pwa-v4";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -31,7 +31,7 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
 
-  // Dữ liệu phòng (API local hoặc gói mã hóa Cloud) -> Network-first, fallback cache khi mất sóng
+  // Dữ liệu phòng (API local hoặc gói mã hóa theo Mã Kho) -> Network-first, fallback cache khi mất sóng
   if (
     url.pathname.startsWith("/api/rooms") ||
     url.pathname.endsWith("/rooms.enc.json") ||
@@ -51,7 +51,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Ảnh phòng nén + thư viện Leaflet -> Cache-first kèm cập nhật nền để mở cực nhanh ngoài đường
+  // Ảnh phòng theo từng Mã Kho + thư viện Leaflet -> Cache-first kèm cập nhật nền
   if (url.pathname.includes("/photos/") || url.hostname.includes("unpkg.com")) {
     event.respondWith(
       caches.match(req).then((cached) => {
