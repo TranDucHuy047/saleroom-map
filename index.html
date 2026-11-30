@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Kho Phòng" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Bản đồ Sale Phòng Trọ</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="icon-192.png" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Bản đồ Google Maps toàn màn hình -->
+    <div id="map" class="map-canvas" aria-label="Bản đồ kho phòng trọ"></div>
+
+    <!-- Thanh tìm kiếm & bộ lọc chuẩn Google Maps -->
+    <header class="top-hud">
+      <div class="search-card" id="searchCard">
+        <span class="search-icon" aria-hidden="true">🔍</span>
+        <input
+          id="searchInput"
+          type="search"
+          placeholder="Tìm đường, số nhà, mã phòng, chủ nhà..."
+          autocomplete="off"
+          enterkeyhint="search"
+        />
+        <button id="clearSearchBtn" class="clear-btn hidden" type="button" aria-label="Xóa tìm kiếm">✕</button>
+        <button id="listBtn" class="count-badge" type="button" title="Xem danh sách phòng" aria-label="Danh sách phòng">
+          <span id="roomCountBadge">0 phòng</span> ▾
+        </button>
+      </div>
+
+      <div id="filterStrip" class="filter-strip" role="region" aria-label="Bộ lọc nhanh"></div>
+    </header>
+
+    <!-- Thanh gợi ý cài App ra màn hình chính điện thoại (chỉ hiện trên trình duyệt di động) -->
+    <div id="installAppBanner" class="install-app-banner hidden" role="region" aria-label="Cài đặt ứng dụng">
+      <div class="install-app-text">
+        <span class="install-app-ico">📲</span>
+        <span>Cài bản đồ ra màn hình chính như App</span>
+      </div>
+      <div class="install-app-actions">
+        <button id="installAppBtn" class="install-app-cta" type="button">Cài đặt</button>
+        <button id="dismissInstallBtn" class="install-app-close" type="button" aria-label="Đóng gợi ý">✕</button>
+      </div>
+    </div>
+
+    <!-- Biểu ngữ chế độ chỉnh ghim thủ công -->
+    <div id="pinEditBanner" class="pin-edit-banner hidden">
+      <span>📌 Chạm lên bản đồ để đặt lại đúng vị trí hẻm phòng <strong id="pinEditRoomCode"></strong></span>
+      <button id="cancelPinEditBtn" type="button">Hủy</button>
+    </div>
+
+    <!-- Góc dưới trái: Nút Lớp Vệ tinh chuẩn Google Maps + Chú thích màu -->
+    <div class="bottom-left-hud" id="bottomLeftHud">
+      <button id="layerBtn" class="layer-square-btn" type="button" title="Đổi nền Bản đồ / Vệ tinh" aria-label="Đổi nền bản đồ">
+        <span class="layer-thumb" id="layerThumb">🛰️</span>
+        <span class="layer-caption" id="layerCaption">Vệ tinh</span>
+      </button>
+      <div class="legend-pill" id="legendPill">
+        <span><i class="dot dot-avail"></i>Còn trống</span>
+        <span><i class="dot dot-soon"></i>Sắp trống</span>
+        <span><i class="dot dot-rented"></i>Đã thuê</span>
+      </div>
+    </div>
+
+    <!-- Cụm nút nổi góc dưới phải chuẩn Google Maps (Định vị + Mới nhất + Zoom +/-) -->
+    <div class="map-fab-stack">
+      <button id="locateBtn" class="fab-round-btn" type="button" title="Vị trí hiện tại của bạn" aria-label="Định vị GPS">
+        🎯
+      </button>
+      <button id="refreshBtn" class="fab-round-btn" type="button" title="Tải lại dữ liệu mới nhất" aria-label="Làm mới">
+        🔄
+      </button>
+      <div class="zoom-group" role="group" aria-label="Thu phóng bản đồ">
+        <button id="zoomInBtn" class="zoom-btn" type="button" aria-label="Phóng to">+</button>
+        <div class="zoom-sep"></div>
+        <button id="zoomOutBtn" class="zoom-btn" type="button" aria-label="Thu nhỏ">−</button>
+      </div>
+    </div>
+
+    <!-- Thẻ chi tiết phòng (PC: bảng nổi bên trái như Google Maps | iPhone: Bottom Sheet trượt lên) -->
+    <section id="roomSheet" class="bottom-sheet hidden" aria-live="polite">
+      <div id="sheetHandleArea" class="sheet-handle-area">
+        <div class="sheet-grabber"></div>
+      </div>
+
+      <div class="sheet-content" id="sheetScrollBody">
+        <div class="sheet-header">
+          <div class="sheet-title-wrap">
+            <div class="badge-row">
+              <span id="sheetCode" class="room-code-badge">PT01</span>
+              <span id="sheetStatusPill" class="status-pill status-avail">🟢 Còn phòng</span>
+              <span id="sheetDistancePill" class="distance-pill hidden">Cách 500m</span>
+            </div>
+            <div id="sheetPrice" class="sheet-price">5.200.000đ/tháng</div>
+          </div>
+          <button id="closeSheetBtn" class="close-circle-btn" type="button" aria-label="Đóng chi tiết">✕</button>
+        </div>
+
+        <!-- Địa chỉ chính xác cho Sale -->
+        <div class="address-box">
+          <div class="address-meta">
+            <span class="address-tag" id="sheetPrecisionTag">📍 Địa chỉ dẫn khách</span>
+            <div class="address-actions">
+              <button id="editAddrBtn" class="mini-copy-btn" type="button">✏️ Sửa địa chỉ</button>
+              <button id="copyAddrBtn" class="mini-copy-btn" type="button">📋 Copy địa chỉ</button>
+            </div>
+          </div>
+          <div id="sheetAddress" class="address-text">...</div>
+        </div>
+
+        <!-- Hàng nút hành động chính -->
+        <div class="action-grid">
+          <a id="gmapsBtn" class="primary-dir-btn" href="#" target="_blank" rel="noopener noreferrer">
+            🧭 Chỉ đường Google Maps
+          </a>
+          <a id="appleMapsBtn" class="secondary-act-btn" href="#" target="_blank" rel="noopener noreferrer">
+            🍎 Apple Maps
+          </a>
+          <button id="copyShareBtn" class="secondary-act-btn" type="button">
+            📤 Copy gửi khách
+          </button>
+          <button id="repinBtn" class="secondary-act-btn" type="button">
+            📌 Chỉnh ghim
+          </button>
+        </div>
+
+        <!-- Đổi nhanh tình trạng phòng (ẩn khi xem snapshot / file offline) -->
+        <div id="statusSwitchRow" class="status-switch-row">
+          <span class="section-mini-label">Cập nhật tình trạng nhanh:</span>
+          <div class="status-seg">
+            <button type="button" data-status="Con_phong" class="seg-btn">🟢 Còn phòng</button>
+            <button type="button" data-status="Sap_trong" class="seg-btn">🟡 Sắp trống</button>
+            <button type="button" data-status="Da_thue" class="seg-btn">⚪ Đã thuê</button>
+          </div>
+        </div>
+
+        <!-- Dải ảnh phòng thực tế -->
+        <div id="photoSection" class="detail-section hidden">
+          <div class="section-title">📸 Hình thực tế (<span id="photoCountLabel">0</span> ảnh)</div>
+          <div id="photoCarousel" class="photo-carousel"></div>
+        </div>
+
+        <!-- Bảng chi phí dịch vụ -->
+        <div class="detail-section">
+          <div class="section-title">🧾 Điện nước & Chi phí dịch vụ</div>
+          <div id="feeGrid" class="fee-grid"></div>
+        </div>
+
+        <!-- Tiện ích & Chính sách -->
+        <div id="amenitySection" class="detail-section">
+          <div class="section-title">✨ Tiện ích & Chính sách phòng</div>
+          <ul id="amenityList" class="amenity-list"></ul>
+        </div>
+
+        <!-- Liên hệ chủ nhà / quản lý -->
+        <div class="contact-card" id="contactCard">
+          <div class="contact-info-col">
+            <div class="contact-caption">🏠 Liên hệ Chủ nhà / Quản lý cho thuê</div>
+            <div id="sheetContactText" class="contact-value">Chưa lưu SĐT chủ nhà</div>
+          </div>
+          <div class="contact-btn-group">
+            <button id="editLandlordBtn" class="edit-contact-btn" type="button">✏️ Sửa SĐT</button>
+            <a id="callBtn" class="call-btn hidden" href="#">📞 Gọi chủ nhà</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ngăn kéo danh sách phòng -->
+    <aside id="listDrawer" class="list-drawer hidden" aria-label="Danh sách phòng phù hợp">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-title">Kho phòng (<span id="drawerCount">0</span>)</div>
+          <div id="drawerSub" class="drawer-sub">Chạm vào 1 phòng để xem & chỉ đường</div>
+        </div>
+        <div class="drawer-head-actions">
+          <button id="sortNearBtn" class="mini-pill-btn hidden" type="button">📍 Gần nhất</button>
+          <button id="lockPinBtn" class="mini-pill-btn hidden" type="button">🔒 Đổi PIN</button>
+          <button id="closeDrawerBtn" class="close-circle-btn" type="button" aria-label="Đóng danh sách">✕</button>
+        </div>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+    </aside>
+
+    <!-- Xem ảnh phóng to toàn màn hình -->
+    <div id="lightbox" class="lightbox hidden">
+      <button id="lightboxClose" class="lightbox-close" type="button" aria-label="Đóng ảnh">✕</button>
+      <img id="lightboxImg" alt="Ảnh phòng trọ phóng to" />
+      <div class="lightbox-nav">
+        <button id="lightboxPrev" type="button">‹ Trước</button>
+        <span id="lightboxCounter">1 / 1</span>
+        <button id="lightboxNext" type="button">Sau ›</button>
+      </div>
+    </div>
+
+    <!-- Màn hình khóa PIN (chỉ hiện nếu bật PIN / Cloud AES-256) -->
+    <div id="pinOverlay" class="pin-overlay hidden">
+      <div class="pin-card">
+        <div class="pin-icon">🔐</div>
+        <h2>Kho Phòng Sale Nội Bộ</h2>
+        <p id="pinDesc">Dữ liệu số nhà &amp; SĐT chủ nhà được mã hóa AES-256. Chỉ cần nhập mã PIN 1 lần đầu, điện thoại sẽ tự lưu cho các lần mở sau.</p>
+        <form id="pinForm">
+          <input
+            id="pinInput"
+            type="password"
+            inputmode="numeric"
+            placeholder="Nhập mã PIN..."
+            autocomplete="off"
+          />
+          <div id="pinError" class="pin-error hidden">Mã PIN chưa đúng, vui lòng thử lại.</div>
+          <button type="submit" class="pin-submit-btn">Mở Bản đồ</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Hướng dẫn 2 bước đưa App ra Màn hình chính iPhone Safari -->
+    <div id="iosInstallModal" class="pin-overlay hidden">
+      <div class="pin-card ios-install-card">
+        <div class="pin-icon">📱</div>
+        <h2>Cài App lên Màn hình chính</h2>
+        <ol class="ios-install-steps">
+          <li><strong>Bước 1:</strong> Bấm nút <strong>Chia sẻ (⬆️)</strong> ở thanh dưới cùng Safari (hoặc nút <strong>⋮</strong> trên Chrome Android).</li>
+          <li><strong>Bước 2:</strong> Chọn <strong>"Thêm vào Màn hình chính"</strong> (Add to Home Screen) rồi bấm <strong>Thêm</strong>.</li>
+        </ol>
+        <p class="ios-install-note">Sau khi thêm, bạn bấm thẳng biểu tượng <strong>Kho Phòng</strong> ngoài màn hình để mở bằng 4G hoặc Offline bất cứ lúc nào.</p>
+        <button id="closeIosInstallBtn" type="button" class="pin-submit-btn">Đã hiểu</button>
+      </div>
+    </div>
+
+    <!-- Thông báo nổi ngắn (Toast) -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
+  <script src="rooms_snapshot.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
