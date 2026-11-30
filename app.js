@@ -414,19 +414,86 @@
   }
 
   async function syncFromPcUrl(rawUrl) {
-    let clean = String(rawUrl || "").trim().replace(/\/+$/, "");
-    if (!clean) throw new Error("Vui lòng nhập Link HTTPS đồng bộ từ phần mềm PC.");
-    if (!/^https?:\/\//i.test(clean)) clean = `https://${clean}`;
-    const res = await apiFetch(
-      `${clean}/api/export_pack`,
-      { headers: { "Bypass-Tunnel-Reminder": "true" } },
-      18000
-    );
+    const syncInput = el("syncServerInput");
+    const rawInput = String(rawUrl || "").trim();
+    if (!rawInput) {
+      throw new Error("Vui lòng dán Link đồng bộ HTTPS (dạng https://....lhr.life) từ phần mềm PC.");
+    }
+
+    // Nếu người dùng dán nhầm Mã Kho hoặc link ?kho=... vào ô Sync PC -> tự mở đúng Kho Cloud
+    const khoInline = rawInput.match(/[?&#]kho=([a-z0-9\-]+)/i);
+    if (khoInline || /^kho-[a-z0-9]+$/i.test(rawInput)) {
+      const wid = (khoInline ? khoInline[1] : rawInput).trim().toLowerCase();
+      STATE.workspaceId = wid;
+      STATE.preferCloudWorkspace = true;
+      safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, wid);
+      await loadData(true);
+      return;
+    }
+
+    let candidate = rawInput;
+    if (/[\s\r\n]/.test(candidate)) {
+      const urlMatch = candidate.match(/https?:\/\/[^\s"'<>]+/i);
+      if (urlMatch) {
+        candidate = urlMatch[0];
+      } else {
+        if (syncInput) syncInput.value = "";
+        throw new Error(
+          "⚠️ Nội dung vừa dán là bài viết văn bản (không phải Link)! Hãy qua phần mềm PC mục 'Bản đồ iPhone' → bấm '🔗 Bật Link HTTPS đồng bộ' (link dạng https://....lhr.life sẽ tự copy) rồi dán lại."
+        );
+      }
+    }
+
+    if (!/^https?:\/\//i.test(candidate)) {
+      candidate = `https://${candidate}`;
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(candidate);
+    } catch (_urlErr) {
+      if (syncInput) syncInput.value = "";
+      throw new Error("Link chưa đúng định dạng (ví dụ đúng: https://abc123.app.lhr.life).");
+    }
+
+    const innerSync = parsedUrl.searchParams.get("sync");
+    if (innerSync) {
+      const cleanInner = /^https?:\/\//i.test(innerSync) ? innerSync : `https://${innerSync}`;
+      try {
+        parsedUrl = new URL(cleanInner);
+      } catch (_innerErr) {
+        throw new Error("Link đồng bộ bên trong ?sync= chưa hợp lệ.");
+      }
+    }
+
+    const host = String(parsedUrl.hostname || "").toLowerCase();
+    if (host === "admin.localhost.run") {
+      throw new Error(
+        "Link admin.localhost.run là link cũ bị lỗi — hãy bấm Tắt rồi Bật lại nút 'Link HTTPS đồng bộ' trên phần mềm PC để lấy link .lhr.life mới!"
+      );
+    }
+    if (!host || (!host.includes(".") && host !== "localhost" && host !== "127.0.0.1")) {
+      throw new Error("Tên miền Link chưa hợp lệ (phải có dạng https://xxxx.app.lhr.life).");
+    }
+
+    let res;
+    try {
+      res = await apiFetch(
+        `${parsedUrl.origin}/api/export_pack`,
+        { headers: { "Bypass-Tunnel-Reminder": "true" } },
+        25000
+      );
+    } catch (_netErr) {
+      throw new Error(
+        "Không kết nối được tới Link đồng bộ PC (kiểm tra nút 'Link HTTPS đồng bộ' trên máy tính đang bật xanh, hoặc dùng Cách 1: Chọn file .saleroom.json)."
+      );
+    }
+
     if (!res.ok) {
       throw new Error(`Máy tính chưa bật Link đồng bộ hoặc lỗi HTTP ${res.status}`);
     }
     const packObj = await res.json();
-    await importSaleroomPackObject(packObj, clean);
+    await importSaleroomPackObject(packObj, parsedUrl.origin);
     showToast(`✅ Đã đồng bộ ${packObj.room_count || 0} phòng vào bộ nhớ điện thoại!`, 3200);
   }
 
