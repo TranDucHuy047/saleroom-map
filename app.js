@@ -611,12 +611,18 @@
       const authRes = await apiFetch("/api/auth_check", {}, probeTimeout);
       const authJson = await authRes.json();
       if (authJson.pin_required && !authJson.authorized) {
+        if (STATE.isFileProtocol) {
+          throw new Error("Local file:// falls back to rooms_snapshot.js");
+        }
         el("pinOverlay").classList.remove("hidden");
         return;
       }
 
       const res = await apiFetch("/api/rooms", {}, probeTimeout);
       if (res.status === 401) {
+        if (STATE.isFileProtocol) {
+          throw new Error("Local file:// falls back to rooms_snapshot.js");
+        }
         el("pinOverlay").classList.remove("hidden");
         return;
       }
