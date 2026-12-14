@@ -4,6 +4,7 @@
   const LOCAL_BRIDGE_BASE = "http://127.0.0.1:18766";
   const PIN_STORAGE_KEY = "salemap_saved_pin_v1";
   const WORKSPACE_STORAGE_KEY = "salemap_workspace_id_v1";
+  const LAST_CLOUD_WORKSPACE_KEY = "salemap_last_cloud_wid_v1";
   const MOBILE_EDITS_KEY = "salemap_mobile_edits_v1";
   const INSTALL_DISMISS_KEY = "salemap_install_dismissed";
   const CHAT_API_STORAGE_KEY = "salemap_chat_api_url_v1";
@@ -49,6 +50,7 @@
     const urlChatApi = _readParamBoth("chat_api").replace(/\/+$/, "");
     if (urlKho) {
       safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, urlKho);
+      safeStorageSet(localStorage, LAST_CLOUD_WORKSPACE_KEY, urlKho);
     }
     if (urlChatApi) {
       safeStorageSet(localStorage, CHAT_API_STORAGE_KEY, urlChatApi);
@@ -409,15 +411,20 @@
     if (!packObj.encrypted && !packObj.payload) {
       throw new Error("Gói dữ liệu phòng bị trống.");
     }
+    const packWid = String(packObj.workspace_id || (packObj.payload && packObj.payload.workspace_id) || "").trim().toLowerCase();
     await vaultSet("active_bundle", {
       mode: "imported",
       encrypted: Boolean(packObj.encrypted),
       envelope: packObj.envelope || null,
       payload: packObj.payload || null,
+      workspaceId: packWid,
       syncedAt: String(packObj.synced_at || ""),
       ownerHint: String(packObj.owner_hint || ""),
       sourceLabel: String(sourceLabel || "")
     });
+    if (packWid) {
+      safeStorageSet(localStorage, LAST_CLOUD_WORKSPACE_KEY, packWid);
+    }
     STATE.workspaceId = "";
     STATE.preferCloudWorkspace = false;
     safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, "");
@@ -438,6 +445,7 @@
       STATE.workspaceId = wid;
       STATE.preferCloudWorkspace = true;
       safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, wid);
+      safeStorageSet(localStorage, LAST_CLOUD_WORKSPACE_KEY, wid);
       await loadData(true);
       return;
     }
@@ -547,7 +555,8 @@
     }
   }
 
-  async function loadData(fitToPins = true) {
+  async function loadData(fitToPins = true, options = {}) {
+    const manualRefresh = Boolean(options && options.manualRefresh);
     // Tầng 1: File xuất Offline độc lập (BanDoSale_iPhone.html)
     if (STATE.isStandalone && window.__STANDALONE_DATA__) {
       applyPayload(window.__STANDALONE_DATA__, fitToPins);
@@ -569,43 +578,104 @@
       }
 
       const savedBundle = await vaultGet("active_bundle");
-      const wid = String(STATE.workspaceId || "").trim().toLowerCase();
+      let wid = String(STATE.workspaceId || "").trim().toLowerCase();
 
       // Nhánh A: Điện thoại đang giữ Gói Kho Phòng đã nạp (.saleroom.json hoặc Đồng bộ từ PC)
       if (savedBundle && savedBundle.mode === "imported" && !STATE.preferCloudWorkspace) {
-        el("connectOverlay").classList.add("hidden");
-        if (!savedBundle.encrypted && savedBundle.payload) {
-          el("pinOverlay").classList.add("hidden");
-          applyPayload(savedBundle.payload, fitToPins);
-          return;
+        let upgradedToCloudWid = "";
+        if (manualRefresh) {
+          const srcLabel = String(savedBundle.sourceLabel || "").trim();
+          if (/^https?:\/\//i.test(srcLabel)) {
+            try {
+              const liveUrl = `${srcLabel.replace(/\/+$/, "")}/api/export_pack`;
+              const liveRes = await apiFetch(
+                liveUrl,
+                { cache: "no-store", headers: { "Bypass-Tunnel-Reminder": "true" } },
+                6000
+              );
+              if (liveRes.ok) {
+                const freshPack = await liveRes.json();
+                await importSaleroomPackObject(freshPack, srcLabel);
+                showToast(`✅ Đã đồng bộ ${freshPack.room_count || STATE.rooms.length} phòng mới từ Máy tính!`, 3000);
+                return;
+              }
+            } catch (_pcErr) {}
+          }
+          const candidateWid = String(
+            savedBundle.workspaceId ||
+              STATE.workspaceId ||
+              safeStorageGet(localStorage, LAST_CLOUD_WORKSPACE_KEY) ||
+              ""
+          )
+            .trim()
+            .toLowerCase();
+          if (candidateWid) {
+            try {
+              const probeRes = await apiFetch(
+                `./workspaces/${encodeURIComponent(candidateWid)}/rooms.enc.json?t=${Date.now()}`,
+                { cache: "no-store" },
+                7000
+              );
+              if (probeRes.ok) {
+                STATE.workspaceId = candidateWid;
+                STATE.preferCloudWorkspace = true;
+                safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, candidateWid);
+                safeStorageSet(localStorage, LAST_CLOUD_WORKSPACE_KEY, candidateWid);
+                await vaultSet("active_bundle", null);
+                upgradedToCloudWid = candidateWid;
+                wid = candidateWid;
+              }
+            } catch (_probeErr) {}
+          }
         }
-        if (savedBundle.encrypted && savedBundle.envelope) {
-          const label = savedBundle.ownerHint
-            ? `Kho riêng: ${savedBundle.ownerHint}`
-            : "Kho dữ liệu trên điện thoại";
-          if (!STATE.pin) {
-            showPinOverlayForCloud(label, false);
+
+        if (!upgradedToCloudWid) {
+          el("connectOverlay").classList.add("hidden");
+          if (!savedBundle.encrypted && savedBundle.payload) {
+            el("pinOverlay").classList.add("hidden");
+            applyPayload(savedBundle.payload, fitToPins);
+            if (manualRefresh) {
+              showToast(
+                `📦 Đang xem gói file tĩnh (${STATE.rooms.length} phòng) — nạp file .saleroom.json mới hoặc nhập Mã Kho Cloud để tự đồng bộ!`,
+                3600
+              );
+            }
             return;
           }
-          try {
-            const decrypted = await decryptCloudEnvelope(savedBundle.envelope, STATE.pin);
-            if (decrypted && decrypted.ok) {
-              STATE.usingSnapshot = false;
-              STATE.pinAttempted = false;
-              safeStorageSet(localStorage, PIN_STORAGE_KEY, STATE.pin);
-              safeStorageSet(sessionStorage, "sale_map_pin", STATE.pin);
-              el("pinError").classList.add("hidden");
-              el("pinOverlay").classList.add("hidden");
-              applyPayload(decrypted, fitToPins);
-              updateLockPinButtonVisibility();
+          if (savedBundle.encrypted && savedBundle.envelope) {
+            const label = savedBundle.ownerHint
+              ? `Kho riêng: ${savedBundle.ownerHint}`
+              : "Kho dữ liệu trên điện thoại";
+            if (!STATE.pin) {
+              showPinOverlayForCloud(label, false);
               return;
             }
-          } catch (_decErr) {
-            STATE.pin = "";
-            safeStorageSet(localStorage, PIN_STORAGE_KEY, "");
-            safeStorageSet(sessionStorage, "sale_map_pin", "");
-            showPinOverlayForCloud(label, STATE.pinAttempted);
-            return;
+            try {
+              const decrypted = await decryptCloudEnvelope(savedBundle.envelope, STATE.pin);
+              if (decrypted && decrypted.ok) {
+                STATE.usingSnapshot = false;
+                STATE.pinAttempted = false;
+                safeStorageSet(localStorage, PIN_STORAGE_KEY, STATE.pin);
+                safeStorageSet(sessionStorage, "sale_map_pin", STATE.pin);
+                el("pinError").classList.add("hidden");
+                el("pinOverlay").classList.add("hidden");
+                applyPayload(decrypted, fitToPins);
+                updateLockPinButtonVisibility();
+                if (manualRefresh) {
+                  showToast(
+                    `📦 Đang xem gói file tĩnh (${STATE.rooms.length} phòng) — nạp file .saleroom.json mới hoặc nhập Mã Kho Cloud để tự đồng bộ!`,
+                    3600
+                  );
+                }
+                return;
+              }
+            } catch (_decErr) {
+              STATE.pin = "";
+              safeStorageSet(localStorage, PIN_STORAGE_KEY, "");
+              safeStorageSet(sessionStorage, "sale_map_pin", "");
+              showPinOverlayForCloud(label, STATE.pinAttempted);
+              return;
+            }
           }
         }
       }
@@ -616,7 +686,11 @@
         let notFound = false;
         let fromOfflineCache = false;
         try {
-          const res = await apiFetch(`./workspaces/${encodeURIComponent(wid)}/rooms.enc.json?t=${Date.now()}`, {}, 7000);
+          const res = await apiFetch(
+            `./workspaces/${encodeURIComponent(wid)}/rooms.enc.json?t=${Date.now()}`,
+            { cache: "no-store" },
+            7000
+          );
           if (res.status === 404) {
             notFound = true;
           } else if (res.ok) {
@@ -658,6 +732,7 @@
             safeStorageSet(localStorage, PIN_STORAGE_KEY, STATE.pin);
             safeStorageSet(sessionStorage, "sale_map_pin", STATE.pin);
             safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, wid);
+            safeStorageSet(localStorage, LAST_CLOUD_WORKSPACE_KEY, wid);
             await vaultSet("active_bundle", null);
             el("connectOverlay").classList.add("hidden");
             el("pinError").classList.add("hidden");
@@ -665,7 +740,9 @@
             applyPayload(decrypted, fitToPins);
             updateLockPinButtonVisibility();
             if (fromOfflineCache) {
-              showToast(`📶 Đang chạy Offline (Mã Kho ${wid})`, 2500);
+              showToast(`📶 Mất mạng — đang mở ${STATE.rooms.length} phòng lưu sẵn (${wid})`, 2800);
+            } else if (manualRefresh) {
+              showToast(`✅ Đã đồng bộ ${STATE.rooms.length} phòng (cập nhật ${decrypted.synced_at || "mới nhất"})!`, 3000);
             }
             return;
           }
@@ -686,7 +763,7 @@
     // Tầng 3: Kết nối máy chủ SaleMapServer (http:// / https:// hoặc thử nối 127.0.0.1:18766 khi mở file://)
     const probeTimeout = STATE.isFileProtocol ? 1400 : 6000;
     try {
-      const authRes = await apiFetch("/api/auth_check", {}, probeTimeout);
+      const authRes = await apiFetch("/api/auth_check", { cache: "no-store" }, probeTimeout);
       const authJson = await authRes.json();
       if (authJson.pin_required && !authJson.authorized) {
         if (STATE.isFileProtocol) {
@@ -696,7 +773,7 @@
         return;
       }
 
-      const res = await apiFetch("/api/rooms", {}, probeTimeout);
+      const res = await apiFetch("/api/rooms", { cache: "no-store" }, probeTimeout);
       if (res.status === 401) {
         if (STATE.isFileProtocol) {
           throw new Error("Local file:// falls back to rooms_snapshot.js");
@@ -714,6 +791,9 @@
         el("pinOverlay").classList.add("hidden");
         applyPayload(data, fitToPins);
         updateLockPinButtonVisibility();
+        if (manualRefresh) {
+          showToast(`✅ Đã đồng bộ ${STATE.rooms.length} phòng từ Máy tính!`, 2600);
+        }
         return;
       }
     } catch (_err) {
@@ -1365,7 +1445,7 @@
           if (reg) reg.update().catch(() => {});
         }).catch(() => {});
       }
-      loadData(false);
+      loadData(false, { manualRefresh: true });
     });
 
     el("sortNearBtn").addEventListener("click", () => {
@@ -1608,6 +1688,7 @@
         STATE.workspaceId = wid;
         STATE.preferCloudWorkspace = true;
         safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, wid);
+        safeStorageSet(localStorage, LAST_CLOUD_WORKSPACE_KEY, wid);
         if (pin) {
           STATE.pin = pin;
           STATE.pinAttempted = true;
@@ -2392,5 +2473,22 @@
     initInstallPrompt();
     registerServiceWorker();
     loadData(true);
+
+    let lastHiddenAt = 0;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        lastHiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible" && lastHiddenAt > 0 && Date.now() - lastHiddenAt >= 15000) {
+        lastHiddenAt = 0;
+        if (!STATE.isStandalone && !STATE.isFileProtocol && "serviceWorker" in navigator) {
+          navigator.serviceWorker.getRegistration().then((reg) => {
+            if (reg) reg.update().catch(() => {});
+          }).catch(() => {});
+        }
+        loadData(false, { manualRefresh: false });
+      }
+    });
   });
 })();

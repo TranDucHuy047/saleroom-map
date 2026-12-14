@@ -1,9 +1,9 @@
-const CACHE_NAME = "salemap-pwa-v7";
+const CACHE_NAME = "salemap-pwa-v8";
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css?v=7",
-  "./app.js?v=7",
+  "./styles.css?v=8",
+  "./app.js?v=8",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png"
@@ -31,14 +31,27 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
 
-  // Dữ liệu phòng (API local hoặc gói mã hóa theo Mã Kho) -> Network-first, fallback cache khi mất sóng
-  if (
-    url.pathname.startsWith("/api/rooms") ||
-    url.pathname.endsWith("/rooms.enc.json") ||
-    url.pathname.endsWith("/meta.json")
-  ) {
+  // Dữ liệu kho phòng Cloud (rooms.enc.json / meta.json) -> Bypass cache trình duyệt, lưu theo path chuẩn
+  if (url.origin === location.origin && url.pathname.includes("/workspaces/") && url.pathname.endsWith(".json")) {
+    const normKey = url.origin + url.pathname;
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: "no-store" })
+        .then((res) => {
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(normKey, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(normKey))
+    );
+    return;
+  }
+
+  // API local (/api/rooms) -> Network-first, bypass cache
+  if (url.pathname.startsWith("/api/rooms")) {
+    event.respondWith(
+      fetch(req, { cache: "no-store" })
         .then((res) => {
           if (res.ok) {
             const clone = res.clone();
