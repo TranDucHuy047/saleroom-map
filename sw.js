@@ -1,9 +1,9 @@
-const CACHE_NAME = "salemap-pwa-v5";
+const CACHE_NAME = "salemap-pwa-v7";
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css",
-  "./app.js",
+  "./styles.css?v=7",
+  "./app.js?v=7",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png"
@@ -73,7 +73,7 @@ self.addEventListener("fetch", (event) => {
   // Tài nguyên cùng nguồn gốc (App shell)
   if (url.origin === location.origin) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: "no-cache" })
         .then((res) => {
           if (res.ok) {
             const clone = res.clone();

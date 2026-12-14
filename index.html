@@ -17,7 +17,7 @@
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
     crossorigin=""
   />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -75,8 +75,11 @@
       </div>
     </div>
 
-    <!-- Cụm nút nổi góc dưới phải chuẩn Google Maps (Định vị + Mới nhất + Zoom +/-) -->
+    <!-- Cụm nút nổi góc dưới phải chuẩn Google Maps (Trợ lý AI + Định vị + Mới nhất + Zoom +/-) -->
     <div class="map-fab-stack">
+      <button id="aiChatFab" class="fab-round-btn fab-ai-btn" type="button" title="Hỏi AI tìm phòng 24/24" aria-label="Mở trợ lý AI tìm phòng">
+        <span aria-hidden="true">🤖</span>
+      </button>
       <button id="locateBtn" class="fab-round-btn" type="button" title="Vị trí hiện tại của bạn" aria-label="Định vị GPS">
         🎯
       </button>
@@ -279,6 +282,58 @@
       </div>
     </div>
 
+    <!-- Thanh thu nhỏ để quay lại danh sách AI trên điện thoại -->
+    <button id="aiMinimizedBar" class="ai-minimized-pill hidden" type="button" aria-label="Mở lại danh sách gợi ý AI">
+      <span>🤖 Xem lại gợi ý AI</span>
+    </button>
+
+    <!-- Khung Chatbox AI Gemini 24/24 tìm phòng theo tài chính & yêu cầu -->
+    <section id="aiChatPanel" class="ai-chat-panel hidden" aria-label="Trợ lý AI Kho Phòng">
+      <div class="ai-chat-header">
+        <div class="ai-head-left">
+          <div class="ai-avatar">🤖</div>
+          <div class="ai-head-titles">
+            <div class="ai-title-row">
+              <strong>Trợ lý AI Kho Phòng</strong>
+              <span id="aiModeBadge" class="ai-mode-badge">24/24 Cloud</span>
+            </div>
+            <div class="ai-subtitle">Chỉ lọc &amp; tư vấn phòng trong kho của nhóm</div>
+          </div>
+        </div>
+        <div class="ai-head-actions">
+          <button id="aiConfigBtn" class="ai-icon-btn" type="button" title="Cài đặt Link Cloud AI" aria-label="Cài đặt Chatbox AI">⚙️</button>
+          <button id="aiResetBtn" class="ai-icon-btn" type="button" title="Cuộc trò chuyện mới" aria-label="Làm mới đoạn chat">🔄</button>
+          <button id="aiCloseBtn" class="close-circle-btn" type="button" aria-label="Đóng Trợ lý AI">✕</button>
+        </div>
+      </div>
+
+      <div id="aiConfigBox" class="ai-config-box hidden">
+        <div class="ai-config-label">Link Backend Cloud 24/24 (Cloudflare Worker URL)</div>
+        <div class="ai-config-row">
+          <input id="aiEndpointInput" type="url" class="ai-config-input" placeholder="https://saleroom-ai-chat....workers.dev" autocomplete="off" />
+          <button id="aiSaveEndpointBtn" type="button" class="ai-config-save">Lưu</button>
+        </div>
+      </div>
+
+      <div id="aiMapFilterBar" class="ai-map-filter-bar hidden">
+        <span id="aiMapFilterText">Đang lọc phòng AI gợi ý</span>
+        <button id="aiClearMapFilterBtn" type="button">Hiện tất cả</button>
+      </div>
+
+      <div id="aiChatMessages" class="ai-chat-messages" aria-live="polite"></div>
+
+      <form id="aiChatForm" class="ai-chat-form">
+        <textarea
+          id="aiChatInput"
+          rows="1"
+          maxlength="500"
+          placeholder="VD: Tài chính 4tr5 ở Tân Bình, cần cửa sổ thoáng..."
+          enterkeyhint="send"
+        ></textarea>
+        <button id="aiSendBtn" type="submit" class="ai-send-btn" aria-label="Gửi câu hỏi tìm phòng">Gửi</button>
+      </form>
+    </section>
+
     <!-- Thông báo nổi ngắn (Toast) -->
     <div id="toast" class="toast hidden"></div>
   </div>
@@ -288,6 +343,6 @@
     crossorigin=""
   ></script>
   <script src="rooms_snapshot.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>

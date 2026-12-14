@@ -6,6 +6,7 @@
   const WORKSPACE_STORAGE_KEY = "salemap_workspace_id_v1";
   const MOBILE_EDITS_KEY = "salemap_mobile_edits_v1";
   const INSTALL_DISMISS_KEY = "salemap_install_dismissed";
+  const CHAT_API_STORAGE_KEY = "salemap_chat_api_url_v1";
   const VAULT_DB_NAME = "salemap_vault_v1";
   const VAULT_STORE = "kv";
   const _vaultMemFallback = new Map();
@@ -45,8 +46,12 @@
   function resolveInitialWorkspaceState() {
     const urlKho = _readParamBoth("kho").toLowerCase();
     const urlSync = _readParamBoth("sync");
+    const urlChatApi = _readParamBoth("chat_api").replace(/\/+$/, "");
     if (urlKho) {
       safeStorageSet(localStorage, WORKSPACE_STORAGE_KEY, urlKho);
+    }
+    if (urlChatApi) {
+      safeStorageSet(localStorage, CHAT_API_STORAGE_KEY, urlChatApi);
     }
     if (urlKho || urlSync) {
       try {
@@ -60,7 +65,8 @@
     return {
       workspaceId: urlKho || safeStorageGet(localStorage, WORKSPACE_STORAGE_KEY).toLowerCase(),
       preferCloudWorkspace: Boolean(urlKho),
-      pendingSyncUrl: urlSync
+      pendingSyncUrl: urlSync,
+      chatApiOverride: urlChatApi || safeStorageGet(localStorage, CHAT_API_STORAGE_KEY).replace(/\/+$/, "")
     };
   }
 
@@ -92,7 +98,12 @@
     isSatellite: false,
     editingPinCode: null,
     lightboxPhotos: [],
-    lightboxIndex: 0
+    lightboxIndex: 0,
+    chatApiUrl: _initWs.chatApiOverride || String(window.__CHAT_API_URL__ || "").trim().replace(/\/+$/, ""),
+    aiFilteredCodes: null,
+    aiHistory: [],
+    aiSending: false,
+    aiLastMatchedCount: 0
   };
 
   let deferredInstallPrompt = null;
@@ -729,6 +740,12 @@
   }
 
   function applyPayload(data, fitToPins) {
+    if (data && typeof data.chat_api_url === "string" && data.chat_api_url.trim()) {
+      const savedOverride = safeStorageGet(localStorage, CHAT_API_STORAGE_KEY).trim();
+      if (!savedOverride) {
+        STATE.chatApiUrl = data.chat_api_url.trim().replace(/\/+$/, "");
+      }
+    }
     let rooms = Array.isArray(data.rooms) ? data.rooms : [];
     if (STATE.isCloudMode) {
       const mobileEdits = loadMobileEdits();
@@ -748,6 +765,7 @@
     el("statusSwitchRow").classList.toggle("hidden", readOnly);
     el("refreshBtn").classList.toggle("hidden", STATE.isStandalone);
     updateLockPinButtonVisibility();
+    updateAiModeBadge();
 
     buildFilterChips();
     applyFilters(fitToPins);
@@ -761,7 +779,16 @@
     const strip = el("filterStrip");
     strip.innerHTML = "";
 
-    const defs = [
+    const defs = [];
+    if (STATE.aiFilteredCodes && STATE.aiFilteredCodes.size > 0) {
+      defs.push({
+        label: `🤖 Đang lọc ${STATE.aiFilteredCodes.size} phòng AI (✕ Bỏ lọc)`,
+        isActive: true,
+        activeCls: "chip-ai-filter",
+        onClick: () => clearAiMapFilter()
+      });
+    }
+    defs.push(
       {
         label: "🟢 Còn trống",
         isActive: STATE.onlyAvailable,
@@ -774,18 +801,21 @@
       },
       {
         label: "📋 Tất cả",
-        isActive: !STATE.onlyAvailable && !STATE.districtFilter && !STATE.priceFilter && !STATE.tagFilter,
+        isActive: !STATE.onlyAvailable && !STATE.districtFilter && !STATE.priceFilter && !STATE.tagFilter && !STATE.aiFilteredCodes,
         activeCls: "active",
         onClick: () => {
           STATE.onlyAvailable = false;
           STATE.districtFilter = "";
           STATE.priceFilter = "";
           STATE.tagFilter = "";
+          STATE.aiFilteredCodes = null;
+          const bar = el("aiMapFilterBar");
+          if (bar) bar.classList.add("hidden");
           buildFilterChips();
           applyFilters(true);
         }
       }
-    ];
+    );
 
     STATE.districts.forEach((dist) => {
       defs.push({
@@ -846,6 +876,9 @@
   }
 
   function matchesFilters(room) {
+    if (STATE.aiFilteredCodes && STATE.aiFilteredCodes.size > 0) {
+      if (!STATE.aiFilteredCodes.has(room.ma_phong)) return false;
+    }
     if (STATE.onlyAvailable && room.tinh_trang_phong === "Da_thue") return false;
     if (STATE.districtFilter && room.quan !== STATE.districtFilter) return false;
 
@@ -1327,6 +1360,11 @@
     el("zoomOutBtn").addEventListener("click", () => { if (map) map.zoomOut(); });
     el("refreshBtn").addEventListener("click", () => {
       showToast("Đang đồng bộ kho phòng...");
+      if (!STATE.isStandalone && !STATE.isFileProtocol && "serviceWorker" in navigator) {
+        navigator.serviceWorker.getRegistration().then((reg) => {
+          if (reg) reg.update().catch(() => {});
+        }).catch(() => {});
+      }
       loadData(false);
     });
 
@@ -1618,6 +1656,688 @@
     }
   }
 
+  /* ==================== CHATBOX AI GEMINI 24/24 ==================== */
+  const AI_STARTER_PROMPTS = [
+    "Tài chính 4tr5 ở Tân Bình có phòng nào thoáng?",
+    "Tìm phòng 1PN tách bếp hoặc có gác lửng",
+    "Phòng dưới 4tr còn trống ở khu vực nào?",
+    "Có phòng nào có thang máy gần sân bay không?"
+  ];
+
+  function updateAiModeBadge() {
+    const badge = el("aiModeBadge");
+    if (!badge) return;
+    if (STATE.chatApiUrl) {
+      badge.textContent = "24/24 Cloud";
+      badge.className = "ai-mode-badge";
+    } else if (!STATE.isCloudMode && !STATE.isStandalone && !STATE.usingSnapshot) {
+      badge.textContent = "PC Gemini";
+      badge.className = "ai-mode-badge is-local";
+    } else {
+      badge.textContent = "⚡ Lọc thông minh";
+      badge.className = "ai-mode-badge is-local";
+    }
+  }
+
+  function applyAiMapFilter(codes) {
+    const clean = (Array.isArray(codes) ? codes : []).map((c) => String(c || "").trim()).filter(Boolean);
+    if (!clean.length) return;
+    STATE.onlyAvailable = false;
+    STATE.districtFilter = "";
+    STATE.priceFilter = "";
+    STATE.tagFilter = "";
+    STATE.aiFilteredCodes = new Set(clean);
+    const bar = el("aiMapFilterBar");
+    const txt = el("aiMapFilterText");
+    if (bar && txt) {
+      txt.textContent = `Đang hiện ${STATE.aiFilteredCodes.size} phòng AI gợi ý trên bản đồ`;
+      bar.classList.remove("hidden");
+    }
+    buildFilterChips();
+    applyFilters(true);
+    showToast(`📍 Đã lọc ${STATE.aiFilteredCodes.size} phòng AI gợi ý lên bản đồ`);
+  }
+
+  function clearAiMapFilter() {
+    STATE.aiFilteredCodes = null;
+    const bar = el("aiMapFilterBar");
+    if (bar) bar.classList.add("hidden");
+    buildFilterChips();
+    applyFilters(true);
+  }
+
+  function appendAiWelcome() {
+    const box = el("aiChatMessages");
+    if (!box) return;
+    box.innerHTML = "";
+    const row = document.createElement("div");
+    row.className = "ai-msg-row is-bot";
+
+    const bubble = document.createElement("div");
+    bubble.className = "ai-bubble";
+    bubble.textContent =
+      "Chào bạn! Mình là Trợ lý AI Kho Phòng của nhóm.\nBạn cứ nhắn tài chính, khu vực và yêu cầu phòng (vd: \"tài chính 4tr5 ở Tân Bình, cần cửa sổ thoáng\"), mình sẽ lọc ra các phòng khớp nhất kèm nút xem vị trí ngay.";
+    row.appendChild(bubble);
+
+    const starters = document.createElement("div");
+    starters.className = "ai-starter-chips";
+    AI_STARTER_PROMPTS.forEach((p) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ai-prompt-chip";
+      btn.textContent = p;
+      btn.addEventListener("click", () => {
+        sendAiChatMessage(p);
+      });
+      starters.appendChild(btn);
+    });
+    row.appendChild(starters);
+    box.appendChild(row);
+  }
+
+  function appendUserBubble(text) {
+    const box = el("aiChatMessages");
+    if (!box) return;
+    const row = document.createElement("div");
+    row.className = "ai-msg-row is-user";
+    const bubble = document.createElement("div");
+    bubble.className = "ai-bubble";
+    bubble.textContent = text;
+    row.appendChild(bubble);
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function appendTypingRow() {
+    const box = el("aiChatMessages");
+    if (!box) return null;
+    const row = document.createElement("div");
+    row.className = "ai-msg-row is-bot";
+    row.innerHTML = `<div class="ai-bubble ai-typing"><span></span><span></span><span></span></div>`;
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+    return row;
+  }
+
+  function renderAiMatchedCard(matchItem, totalMatchesInTurn) {
+    const room = STATE.rooms.find(
+      (r) => String(r.ma_phong || "").toLowerCase() === String(matchItem.ma_phong || "").toLowerCase()
+    );
+    if (!room) return null;
+
+    const meta = statusMeta(room.tinh_trang_phong);
+    const thumb = room.photo_urls && room.photo_urls[0] ? photoSrc(room.photo_urls[0]) : "";
+    const badgeTxt = String(matchItem.match_badge || "Phù hợp");
+    const isOver = /nhỉnh/i.test(badgeTxt);
+
+    const card = document.createElement("div");
+    card.className = "ai-room-card";
+
+    card.innerHTML = `
+      <div class="ai-room-top">
+        ${
+          thumb
+            ? `<img class="ai-room-thumb" src="${escapeHtml(thumb)}" alt="${escapeHtml(room.ma_phong)}" loading="lazy" />`
+            : `<div class="ai-room-thumb ai-room-thumb-empty">${escapeHtml(room.ma_phong)}</div>`
+        }
+        <div class="ai-room-meta">
+          <div class="ai-room-badges">
+            <span class="room-code-badge">${escapeHtml(room.ma_phong)}</span>
+            <span class="status-pill ${escapeHtml(meta.pillCls)}">${escapeHtml(meta.label)}</span>
+            <span class="ai-match-badge${isOver ? " is-over" : ""}">${escapeHtml(badgeTxt)}</span>
+          </div>
+          <div class="ai-room-price">${escapeHtml(room.gia_hien_thi || "Liên hệ báo giá")}</div>
+          <div class="ai-room-addr">${escapeHtml(room.dia_chi_goc || room.ten_duong || "")}</div>
+        </div>
+      </div>
+      ${matchItem.reason ? `<div class="ai-room-reason">✨ ${escapeHtml(matchItem.reason)}</div>` : ""}
+      <div class="ai-room-actions">
+        <button type="button" class="ai-act-primary" data-act="view">📍 Xem trên bản đồ</button>
+        <a class="ai-act-sec" href="${escapeHtml(room.google_maps_url || "#")}" target="_blank" rel="noopener noreferrer">🧭 Đường đi</a>
+        <button type="button" class="ai-act-sec" data-act="copy">📤 Copy</button>
+      </div>
+    `;
+
+    card.querySelector('[data-act="view"]').addEventListener("click", () => {
+      STATE.aiLastMatchedCount = totalMatchesInTurn || 1;
+      openRoomSheet(room, true);
+      if (map) map.setView([room.lat, room.lon], 16, { animate: true });
+      if (window.innerWidth < 768) {
+        el("aiChatPanel").classList.add("hidden");
+        const minBar = el("aiMinimizedBar");
+        if (minBar) {
+          minBar.textContent = `🤖 Xem lại gợi ý AI (${STATE.aiLastMatchedCount} phòng)`;
+          minBar.classList.remove("hidden");
+        }
+      }
+    });
+
+    card.querySelector('[data-act="copy"]').addEventListener("click", () => {
+      copyText(buildTenantSummary(room), `📤 Đã copy thông tin phòng ${room.ma_phong} gửi khách!`);
+    });
+
+    return card;
+  }
+
+  function renderAiBotResult(data) {
+    const box = el("aiChatMessages");
+    if (!box) return;
+    const row = document.createElement("div");
+    const isOffTopic = data && data.in_scope === false;
+    row.className = "ai-msg-row is-bot" + (isOffTopic ? " is-offtopic" : "");
+
+    const bubble = document.createElement("div");
+    bubble.className = "ai-bubble";
+    bubble.textContent = String((data && (data.reply || data.error)) || "Không nhận được phản hồi.");
+    row.appendChild(bubble);
+
+    const rawMatches = Array.isArray(data && data.matched_rooms) ? data.matched_rooms : [];
+    const cards = rawMatches
+      .map((m) => renderAiMatchedCard(m, rawMatches.length))
+      .filter(Boolean);
+
+    if (cards.length > 0) {
+      const matchedCodes = rawMatches.map((m) => m.ma_phong).filter(Boolean);
+      const filterBtn = document.createElement("button");
+      filterBtn.type = "button";
+      filterBtn.className = "ai-filter-map-btn";
+      filterBtn.textContent = `📍 Lọc ${cards.length} phòng này trên bản đồ`;
+      filterBtn.addEventListener("click", () => {
+        applyAiMapFilter(matchedCodes);
+        if (window.innerWidth < 768) {
+          STATE.aiLastMatchedCount = cards.length;
+          el("aiChatPanel").classList.add("hidden");
+          const minBar = el("aiMinimizedBar");
+          if (minBar) {
+            minBar.textContent = `🤖 Xem lại gợi ý AI (${cards.length} phòng)`;
+            minBar.classList.remove("hidden");
+          }
+        }
+      });
+      row.appendChild(filterBtn);
+
+      const stack = document.createElement("div");
+      stack.className = "ai-cards-stack";
+      cards.forEach((c) => stack.appendChild(c));
+      row.appendChild(stack);
+    }
+
+    const followups = Array.isArray(data && data.suggested_followups) ? data.suggested_followups : [];
+    if (followups.length > 0) {
+      const chipsWrap = document.createElement("div");
+      chipsWrap.className = "ai-starter-chips";
+      followups.forEach((fq) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ai-prompt-chip";
+        btn.textContent = fq;
+        btn.addEventListener("click", () => sendAiChatMessage(fq));
+        chipsWrap.appendChild(btn);
+      });
+      row.appendChild(chipsWrap);
+    }
+
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function compactRoomsForChatRequest() {
+    return STATE.rooms.slice(0, 120).map((r) => ({
+      ma_phong: r.ma_phong,
+      tinh_trang_phong: r.tinh_trang_phong,
+      quan: r.quan,
+      ten_duong: r.ten_duong,
+      dia_chi_goc: r.dia_chi_goc,
+      gia_vnd: r.gia_vnd,
+      gia_hien_thi: r.gia_hien_thi,
+      dien_tich: r.dien_tich,
+      fees: r.fees || {},
+      tien_ich_list: Array.isArray(r.tien_ich_list) ? r.tien_ich_list.slice(0, 10) : [],
+      quick_tags: Array.isArray(r.quick_tags) ? r.quick_tags : [],
+      lien_he_chu_nha: r.lien_he_chu_nha || ""
+    }));
+  }
+
+  function _normChatText(s) {
+    return String(s || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d")
+      .replace(/[^a-z0-9\s.,]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function _parseVnBudgetMatches(normQ) {
+    const vals = [];
+    // Khớp 4tr5, 4.5tr, 4,5 trieu, 5tr, 4500k
+    const re = /(\d+(?:[.,]\d+)?)\s*(?:tr(?:ieu)?|cu|m)\s*(\d{1,2})?|(\d{3,5})\s*k\b/g;
+    let m;
+    while ((m = re.exec(normQ)) !== null) {
+      if (m[3]) {
+        const v = Number(m[3]) * 1000;
+        if (v >= 500000 && v <= 50000000) vals.push(v);
+      } else if (m[1]) {
+        const major = Number(String(m[1]).replace(",", "."));
+        const tail = m[2] ? Number(m[2]) : 0;
+        let v = major * 1000000;
+        if (tail > 0) {
+          v += m[2].length === 1 ? tail * 100000 : tail * 10000;
+        }
+        if (v >= 500000 && v <= 50000000) vals.push(v);
+      }
+    }
+    return vals;
+  }
+
+  function localSmartRoomMatch(question, compactRooms) {
+    const rooms = Array.isArray(compactRooms) ? compactRooms : [];
+    const nq = _normChatText(question);
+
+    const districtCatalog = [
+      { key: "tan binh", label: "Tân Bình" },
+      { key: "phu nhuan", label: "Phú Nhuận" },
+      { key: "tan phu", label: "Tân Phú" },
+      { key: "go vap", label: "Gò Vấp" },
+      { key: "binh thanh", label: "Bình Thạnh" },
+      { key: "binh tan", label: "Bình Tân" },
+      { key: "thu duc", label: "Thủ Đức" },
+      { key: "quan 1", label: "Quận 1" },
+      { key: "quan 3", label: "Quận 3" },
+      { key: "quan 4", label: "Quận 4" },
+      { key: "quan 5", label: "Quận 5" },
+      { key: "quan 6", label: "Quận 6" },
+      { key: "quan 7", label: "Quận 7" },
+      { key: "quan 8", label: "Quận 8" },
+      { key: "quan 10", label: "Quận 10" },
+      { key: "quan 11", label: "Quận 11" },
+      { key: "quan 12", label: "Quận 12" }
+    ];
+
+    const detectedDistricts = districtCatalog.filter((d) => nq.includes(d.key));
+    const roomDistrictNorms = new Set(rooms.map((r) => _normChatText(r.quan)).filter(Boolean));
+    const hasKnownArea = detectedDistricts.length > 0 || Array.from(roomDistrictNorms).some((d) => d && nq.includes(d));
+    const hasRoomCode = rooms.some((r) => r.ma_phong && nq.includes(_normChatText(r.ma_phong)));
+    const budgets = _parseVnBudgetMatches(nq);
+
+    const domainKeywords = [
+      "phong", "tro", "can ho", "studio", "duplex", "o ghep", "thue", "gia", "tai chinh",
+      "ngan sach", "trieu", "khu vuc", "quan", "duong", "phuong", "ban cong", "cua so",
+      "may lanh", "may giat", "pet", "thu cung", "cho meo", "tu do", "van tay", "gac",
+      "noi that", "con trong", "sap trong", "o lien", "o ngay", "tim", "goi y", "tu van",
+      "dien tich", "thang may", "gui xe", "bep", "tu lanh", "giuong", "an ninh", "san bay",
+      "chot", "kho"
+    ];
+    const inScope =
+      domainKeywords.some((kw) => nq.includes(kw)) ||
+      hasKnownArea ||
+      hasRoomCode ||
+      budgets.length > 0;
+
+    if (!inScope) {
+      return {
+        ok: true,
+        in_scope: false,
+        reply:
+          "Mình chỉ hỗ trợ tra cứu và lọc phòng trọ trong Kho Phòng của nhóm thôi ạ. Bạn hãy hỏi về ngân sách, khu vực (quận/đường) hoặc tiện ích phòng cần tìm nhé!",
+        matched_rooms: [],
+        suggested_followups: [
+          "Phòng còn trống dưới 5tr ở Tân Bình",
+          "Phòng có ban công hoặc cửa sổ thoáng",
+          "Phòng cho nuôi pet hoặc giờ tự do"
+        ]
+      };
+    }
+
+    let minBudget = 0;
+    let maxBudget = 0;
+    const strictUnder = /\b(duoi|toi da|khong qua|nho hon|<=|<)\b/.test(nq);
+    if (budgets.length >= 2) {
+      minBudget = Math.min(...budgets);
+      maxBudget = Math.max(...budgets);
+    } else if (budgets.length === 1) {
+      maxBudget = budgets[0];
+    }
+
+    const featureRules = [
+      { label: "Ban công", patterns: ["ban cong"], roomTerms: ["ban cong", "ban công"] },
+      { label: "Cửa sổ thoáng", patterns: ["cua so", "thoang"], roomTerms: ["cua so", "thoang"] },
+      { label: "Máy giặt", patterns: ["may giat"], roomTerms: ["may giat"] },
+      { label: "Máy lạnh", patterns: ["may lanh", "dieu hoa"], roomTerms: ["may lanh", "dieu hoa"] },
+      { label: "Nuôi pet", patterns: ["pet", "thu cung", "nuoi cho", "nuoi meo"], roomTerms: ["pet", "thu cung", "cho meo"] },
+      { label: "Giờ tự do", patterns: ["gio tu do", "tu do", "khong chung chu"], roomTerms: ["tu do", "khong chung chu", "van tay"] },
+      { label: "Có gác", patterns: ["gac", "duplex"], roomTerms: ["gac", "duplex"] },
+      { label: "Thang máy", patterns: ["thang may"], roomTerms: ["thang may"] },
+      { label: "Bếp / Tủ lạnh", patterns: ["bep", "tu lanh", "full noi that"], roomTerms: ["bep", "tu lanh", "noi that"] },
+      { label: "Studio / 1PN", patterns: ["studio", "1pn", "tach bep"], roomTerms: ["studio", "1pn", "tach bep"] }
+    ];
+    const requestedFeatures = featureRules.filter((f) => f.patterns.some((p) => nq.includes(p)));
+    const wantAvailableOnly = /\b(con trong|o lien|o ngay|vao o)\b/.test(nq);
+
+    const scored = [];
+    for (const r of rooms) {
+      const statusNorm = _normChatText(r.tinh_trang_phong || "");
+      if (statusNorm.includes("da thue") || statusNorm.includes("het phong")) continue;
+      if (wantAvailableOnly && statusNorm.includes("sap trong")) continue;
+
+      const roomBlob = _normChatText(
+        [
+          r.ma_phong,
+          r.quan,
+          r.ten_duong,
+          r.dia_chi_goc,
+          r.dien_tich,
+          ...(Array.isArray(r.tien_ich_list) ? r.tien_ich_list : []),
+          ...(Array.isArray(r.quick_tags) ? r.quick_tags : [])
+        ].join(" ")
+      );
+
+      if (detectedDistricts.length > 0) {
+        const distMatch = detectedDistricts.some(
+          (d) => _normChatText(r.quan).includes(d.key) || roomBlob.includes(d.key)
+        );
+        if (!distMatch) continue;
+      }
+
+      const price = Number(r.gia_vnd || 0);
+      let isSlightlyOver = false;
+      if (maxBudget > 0 && price > 0) {
+        if (minBudget > 0 && price < minBudget * 0.85) continue;
+        const cap = strictUnder ? maxBudget : maxBudget * 1.1;
+        if (price > cap) continue;
+        if (price > maxBudget) isSlightlyOver = true;
+      }
+
+      let score = statusNorm.includes("sap trong") ? 1 : 3;
+      const reasons = [];
+
+      if (r.quan) reasons.push(r.quan);
+      if (maxBudget > 0 && price > 0) {
+        if (!isSlightlyOver) {
+          score += 4;
+          reasons.push(`giá ${r.gia_hien_thi || Math.round(price / 100000) / 10 + "tr"} vừa tầm`);
+        } else {
+          score += 1;
+          reasons.push(`giá ${r.gia_hien_thi} (nhỉnh nhẹ)`);
+        }
+      } else if (r.gia_hien_thi) {
+        reasons.push(r.gia_hien_thi);
+      }
+
+      let featHits = 0;
+      for (const f of requestedFeatures) {
+        if (f.roomTerms.some((t) => roomBlob.includes(t))) {
+          featHits += 1;
+          score += 3;
+          reasons.push(f.label);
+        }
+      }
+      if (requestedFeatures.length > 0 && featHits === 0) {
+        score -= 1;
+      }
+
+      const streetNorm = _normChatText(r.ten_duong);
+      if (streetNorm && streetNorm.length >= 4 && nq.includes(streetNorm)) {
+        score += 5;
+        reasons.push(`trên ${r.ten_duong}`);
+      }
+      if (hasRoomCode && r.ma_phong && nq.includes(_normChatText(r.ma_phong))) {
+        score += 10;
+      }
+
+      scored.push({
+        room: r,
+        score,
+        isSlightlyOver,
+        reason: reasons.slice(0, 4).join(" • ")
+      });
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const pa = Number(a.room.gia_vnd || 99999999);
+      const pb = Number(b.room.gia_vnd || 99999999);
+      return pa - pb;
+    });
+
+    const top = scored.slice(0, 5);
+    if (!top.length) {
+      const areaTxt = detectedDistricts.map((d) => d.label).join(", ");
+      const budgetTxt = maxBudget > 0 ? ` tầm ${(maxBudget / 1000000).toFixed(1).replace(/\.0$/, "")}tr` : "";
+      return {
+        ok: true,
+        in_scope: true,
+        reply: `Chưa tìm thấy phòng còn trống khớp${areaTxt ? " ở " + areaTxt : ""}${budgetTxt} trong kho ${rooms.length} phòng hiện tại. Bạn thử nới thêm khoảng 500k hoặc bỏ bớt tiêu chí phụ nhé!`,
+        matched_rooms: [],
+        suggested_followups: [
+          "Xem tất cả phòng còn trống hiện có",
+          "Phòng dưới 5tr khu vực Tân Bình",
+          "Phòng sắp trống giá tốt"
+        ]
+      };
+    }
+
+    return {
+      ok: true,
+      in_scope: true,
+      reply: `Mình lọc nhanh từ kho ${rooms.length} phòng và chọn ra ${top.length} phòng khớp nhất với yêu cầu của bạn:`,
+      matched_rooms: top.map((item) => ({
+        ma_phong: item.room.ma_phong,
+        match_badge: item.isSlightlyOver ? "Nhỉnh ngân sách" : "Phù hợp",
+        reason: item.reason
+      })),
+      suggested_followups: [
+        "Lọc phòng dưới 4tr còn trống",
+        "Phòng nào có ban công thoáng?",
+        "Tìm thêm ở Phú Nhuận"
+      ]
+    };
+  }
+
+  async function callAiChatBackend(question, compactRooms) {
+    const bodyObj = {
+      question,
+      rooms: compactRooms,
+      history: STATE.aiHistory.slice(-6),
+      pin: STATE.pin || ""
+    };
+
+    const headers = { "Content-Type": "application/json" };
+    if (STATE.pin) headers["X-Map-Pin"] = STATE.pin;
+
+    const useCloudWorker = Boolean(STATE.chatApiUrl);
+    if (useCloudWorker) {
+      try {
+        const res = await apiFetch(
+          `${STATE.chatApiUrl}/api/chat`,
+          { method: "POST", headers, body: JSON.stringify(bodyObj) },
+          35000
+        );
+        const json = await res.json();
+        return json;
+      } catch (err) {
+        if (!STATE.isCloudMode && !STATE.isStandalone && !STATE.usingSnapshot) {
+          // Dự phòng gọi máy chủ local nếu Cloudflare tạm mất kết nối
+          const localRes = await apiFetch(
+            "/api/ai_chat",
+            { method: "POST", headers, body: JSON.stringify(bodyObj) },
+            35000
+          );
+          return await localRes.json();
+        }
+        return localSmartRoomMatch(question, compactRooms);
+      }
+    }
+
+    if (!STATE.isCloudMode && !STATE.isStandalone && !STATE.usingSnapshot) {
+      const localRes = await apiFetch(
+        "/api/ai_chat",
+        { method: "POST", headers, body: JSON.stringify(bodyObj) },
+        35000
+      );
+      return await localRes.json();
+    }
+
+    return localSmartRoomMatch(question, compactRooms);
+  }
+
+  async function sendAiChatMessage(rawText) {
+    if (STATE.aiSending) return;
+    const question = String(rawText || (el("aiChatInput") && el("aiChatInput").value) || "").trim();
+    if (!question) return;
+
+    if (!STATE.rooms.length) {
+      showToast("Vui lòng mở khóa PIN hoặc nạp Kho Phòng trước khi hỏi AI");
+      return;
+    }
+
+    const inputEl = el("aiChatInput");
+    const sendBtn = el("aiSendBtn");
+    if (inputEl && !rawText) {
+      inputEl.value = "";
+      inputEl.style.height = "auto";
+    }
+
+    appendUserBubble(question);
+    const typingEl = appendTypingRow();
+    STATE.aiSending = true;
+    if (sendBtn) sendBtn.disabled = true;
+
+    try {
+      const compactRooms = compactRoomsForChatRequest();
+      const resp = await callAiChatBackend(question, compactRooms);
+      if (typingEl && typingEl.parentElement) typingEl.parentElement.removeChild(typingEl);
+
+      if (!resp || !resp.ok) {
+        if (resp && resp.needs_setup && el("aiConfigBox")) {
+          el("aiConfigBox").classList.remove("hidden");
+        }
+        renderAiBotResult({
+          in_scope: true,
+          reply: (resp && resp.error) || "Không kết nối được máy chủ AI. Hãy kiểm tra mạng và thử lại.",
+          matched_rooms: []
+        });
+        return;
+      }
+
+      STATE.aiHistory.push({ role: "user", text: question });
+      STATE.aiHistory.push({ role: "model", text: resp.reply || "" });
+      if (STATE.aiHistory.length > 8) STATE.aiHistory = STATE.aiHistory.slice(-8);
+
+      renderAiBotResult(resp);
+    } catch (_err) {
+      if (typingEl && typingEl.parentElement) typingEl.parentElement.removeChild(typingEl);
+      renderAiBotResult({
+        in_scope: true,
+        reply: "Mất kết nối tới máy chủ AI 24/24. Vui lòng kiểm tra 4G/Wi-Fi hoặc Link Cloud Worker trong ⚙️.",
+        matched_rooms: []
+      });
+    } finally {
+      STATE.aiSending = false;
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  }
+
+  function openAiChatPanel() {
+    el("listDrawer").classList.add("hidden");
+    const minBar = el("aiMinimizedBar");
+    if (minBar) minBar.classList.add("hidden");
+    el("aiChatPanel").classList.remove("hidden");
+    const fab = el("aiChatFab");
+    if (fab) fab.classList.add("active");
+    updateAiModeBadge();
+    const epInput = el("aiEndpointInput");
+    if (epInput && !epInput.value && STATE.chatApiUrl) {
+      epInput.value = STATE.chatApiUrl;
+    }
+    const msgs = el("aiChatMessages");
+    if (msgs && !msgs.children.length) {
+      appendAiWelcome();
+    }
+  }
+
+  function closeAiChatPanel() {
+    el("aiChatPanel").classList.add("hidden");
+    const fab = el("aiChatFab");
+    if (fab) fab.classList.remove("active");
+  }
+
+  function initAiChatbox() {
+    const fab = el("aiChatFab");
+    const closeBtn = el("aiCloseBtn");
+    const minBar = el("aiMinimizedBar");
+    const resetBtn = el("aiResetBtn");
+    const configBtn = el("aiConfigBtn");
+    const saveEpBtn = el("aiSaveEndpointBtn");
+    const epInput = el("aiEndpointInput");
+    const clearFilterBtn = el("aiClearMapFilterBtn");
+    const form = el("aiChatForm");
+    const input = el("aiChatInput");
+
+    updateAiModeBadge();
+    if (epInput && STATE.chatApiUrl) epInput.value = STATE.chatApiUrl;
+
+    if (fab) {
+      fab.addEventListener("click", () => {
+        const isHidden = el("aiChatPanel").classList.contains("hidden");
+        if (isHidden) openAiChatPanel();
+        else closeAiChatPanel();
+      });
+    }
+    if (closeBtn) closeBtn.addEventListener("click", closeAiChatPanel);
+    if (minBar) minBar.addEventListener("click", openAiChatPanel);
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        STATE.aiHistory = [];
+        appendAiWelcome();
+        clearAiMapFilter();
+      });
+    }
+    if (configBtn) {
+      configBtn.addEventListener("click", () => {
+        const box = el("aiConfigBox");
+        if (!box) return;
+        box.classList.toggle("hidden");
+        if (!box.classList.contains("hidden") && epInput) {
+          epInput.value = STATE.chatApiUrl || "";
+          epInput.focus();
+        }
+      });
+    }
+    if (saveEpBtn) {
+      saveEpBtn.addEventListener("click", () => {
+        const val = String((epInput && epInput.value) || "").trim().replace(/\/+$/, "");
+        STATE.chatApiUrl = val;
+        safeStorageSet(localStorage, CHAT_API_STORAGE_KEY, val);
+        updateAiModeBadge();
+        const box = el("aiConfigBox");
+        if (box) box.classList.add("hidden");
+        showToast(val ? "🟢 Đã lưu Link Chatbox AI 24/24!" : "Đã xóa Link Chatbox AI Cloud");
+      });
+    }
+    if (clearFilterBtn) clearFilterBtn.addEventListener("click", clearAiMapFilter);
+
+    if (form) {
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        sendAiChatMessage();
+      });
+    }
+    if (input) {
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          sendAiChatMessage();
+        }
+      });
+      input.addEventListener("input", () => {
+        input.style.height = "auto";
+        input.style.height = `${Math.min(input.scrollHeight, 92)}px`;
+      });
+    }
+  }
+
   function initInstallPrompt() {
     const banner = el("installAppBanner");
     if (!banner) return;
@@ -1652,13 +2372,23 @@
 
   function registerServiceWorker() {
     if (!STATE.isStandalone && !STATE.isFileProtocol && "serviceWorker" in navigator) {
-      navigator.serviceWorker.register("./sw.js").catch(() => {});
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let refreshing = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!hadController || refreshing) return;
+        refreshing = true;
+        window.location.reload();
+      });
+      navigator.serviceWorker.register("./sw.js").then((reg) => {
+        reg.update().catch(() => {});
+      }).catch(() => {});
     }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     initMap();
     bindEvents();
+    initAiChatbox();
     initInstallPrompt();
     registerServiceWorker();
     loadData(true);
