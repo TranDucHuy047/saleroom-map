@@ -17,7 +17,7 @@
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
     crossorigin=""
   />
-  <link rel="stylesheet" href="styles.css?v=10" />
+  <link rel="stylesheet" href="styles.css?v=11" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -71,6 +71,7 @@
       <div class="legend-pill" id="legendPill">
         <span><i class="dot dot-avail"></i>Còn trống</span>
         <span><i class="dot dot-soon"></i>Sắp trống</span>
+        <span><i class="dot dot-locked"></i>Đã lock</span>
         <span><i class="dot dot-rented"></i>Đã thuê</span>
       </div>
     </div>
@@ -112,6 +113,18 @@
           <button id="closeSheetBtn" class="close-circle-btn" type="button" aria-label="Đóng chi tiết">✕</button>
         </div>
 
+        <div id="lockedInfoBanner" class="locked-info-banner hidden">
+          <div class="locked-banner-top">
+            <span class="locked-banner-title">🔒 PHÒNG ĐÃ LOCK (ĐÃ CHỐT)</span>
+            <span id="lockedBannerTime" class="locked-banner-time"></span>
+          </div>
+          <div id="lockedBannerNote" class="locked-banner-note">Đã khóa giữ phòng trên bản đồ</div>
+          <div class="locked-banner-actions">
+            <button id="copyLockMsgAgainBtn" type="button" class="locked-act-copy">📋 Copy tin Báo Lock</button>
+            <button id="unlockRoomBtn" type="button" class="locked-act-unlock">🔓 Mở khóa</button>
+          </div>
+        </div>
+
         <!-- Địa chỉ chính xác cho Sale -->
         <div class="address-box">
           <div class="address-meta">
@@ -142,10 +155,12 @@
 
         <!-- Đổi nhanh tình trạng phòng (ẩn khi xem snapshot / file offline) -->
         <div id="statusSwitchRow" class="status-switch-row">
+          <button id="openLockModalBtn" type="button" class="lock-deal-cta-btn">🔒 Báo Lock &amp; Khóa phòng đã chốt</button>
           <span class="section-mini-label">Cập nhật tình trạng nhanh:</span>
           <div class="status-seg">
             <button type="button" data-status="Con_phong" class="seg-btn">🟢 Còn phòng</button>
             <button type="button" data-status="Sap_trong" class="seg-btn">🟡 Sắp trống</button>
+            <button type="button" data-status="Da_lock" class="seg-btn seg-btn-lock">🔒 Đã lock</button>
             <button type="button" data-status="Da_thue" class="seg-btn">⚪ Đã thuê</button>
           </div>
           <button id="deleteRoomMapBtn" type="button" class="mini-copy-btn" style="margin-top:8px;width:100%;justify-content:center;color:#ef4444;border-color:rgba(239,68,68,0.35);background:rgba(239,68,68,0.08);padding:7px 10px;font-weight:600;">🗑️ Xóa phòng này khỏi Kho &amp; Excel</button>
@@ -335,6 +350,31 @@
       </form>
     </section>
 
+    <!-- Hộp thoại Báo Lock & Khóa phòng đã chốt -->
+    <div id="lockRoomModal" class="pin-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="lockModalTitle">
+      <div class="pin-card lock-modal-card">
+        <div class="lock-modal-head">
+          <h2 id="lockModalTitle">🔒 Báo Lock Phòng <span id="lockModalCode">PT01</span></h2>
+          <button id="closeLockModalBtn" type="button" class="close-circle-btn" aria-label="Đóng">✕</button>
+        </div>
+        <p class="lock-modal-sub">Khóa phòng đã chốt trên bản đồ và copy sẵn tin Báo Lock gửi Zalo chủ nhà / nhóm sale:</p>
+        <div class="lock-preset-row">
+          <button type="button" class="lock-preset-chip" data-note="Đã nhận cọc giữ phòng">Đã nhận cọc giữ phòng</button>
+          <button type="button" class="lock-preset-chip" data-note="Khách chốt chờ ký HĐ">Khách chốt chờ ký HĐ</button>
+          <button type="button" class="lock-preset-chip" data-note="Đã cọc đủ">Đã cọc đủ</button>
+        </div>
+        <input id="lockNoteInput" type="text" class="lock-note-input" placeholder="Ghi chú cọc / người chốt (tùy chọn)..." autocomplete="off" />
+        <div id="lockMsgPreview" class="lock-msg-preview"></div>
+        <div class="lock-modal-actions">
+          <button id="confirmLockAndCopyBtn" type="button" class="lock-confirm-btn">🔒 Lock trên Map &amp; Copy Báo Lock</button>
+          <div class="lock-sec-row">
+            <button id="shareLockZaloBtn" type="button" class="secondary-act-btn">📲 Chia sẻ Zalo</button>
+            <button id="cancelLockModalBtn" type="button" class="secondary-act-btn">Hủy</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Thông báo nổi ngắn (Toast) -->
     <div id="toast" class="toast hidden"></div>
   </div>
@@ -344,6 +384,6 @@
     crossorigin=""
   ></script>
   <script src="rooms_snapshot.js"></script>
-  <script src="app.js?v=10"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>

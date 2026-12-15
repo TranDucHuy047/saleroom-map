@@ -81,6 +81,7 @@
     districts: [],
     selectedCode: null,
     onlyAvailable: true,
+    lockedOnly: false,
     districtFilter: "",
     priceFilter: "",
     tagFilter: "",
@@ -164,6 +165,9 @@
   function statusMeta(status) {
     if (status === "Sap_trong") {
       return { label: "🟡 Sắp trống", pillCls: "status-soon", pinCls: "pin-soon" };
+    }
+    if (status === "Da_lock") {
+      return { label: "🔒 Đã lock (Chốt)", pillCls: "status-locked", pinCls: "pin-locked" };
     }
     if (status === "Da_thue") {
       return { label: "⚪ Đã thuê", pillCls: "status-rented", pinCls: "pin-rented" };
@@ -941,6 +945,7 @@
   function buildFilterChips() {
     const strip = el("filterStrip");
     strip.innerHTML = "";
+    const lockedCount = STATE.rooms.filter((r) => r.tinh_trang_phong === "Da_lock").length;
 
     const defs = [];
     if (STATE.aiFilteredCodes && STATE.aiFilteredCodes.size > 0) {
@@ -951,34 +956,47 @@
         onClick: () => clearAiMapFilter()
       });
     }
-    defs.push(
-      {
-        label: "🟢 Còn trống",
-        isActive: STATE.onlyAvailable,
-        activeCls: "active-green",
+    defs.push({
+      label: "🟢 Còn trống",
+      isActive: STATE.onlyAvailable && !STATE.lockedOnly,
+      activeCls: "active-green",
+      onClick: () => {
+        STATE.lockedOnly = false;
+        STATE.onlyAvailable = !STATE.onlyAvailable;
+        buildFilterChips();
+        applyFilters(false);
+      }
+    });
+    if (lockedCount > 0 || STATE.lockedOnly) {
+      defs.push({
+        label: `🔒 Đã lock (${lockedCount})`,
+        isActive: STATE.lockedOnly,
+        activeCls: "active-locked",
         onClick: () => {
-          STATE.onlyAvailable = !STATE.onlyAvailable;
-          buildFilterChips();
-          applyFilters(false);
-        }
-      },
-      {
-        label: "📋 Tất cả",
-        isActive: !STATE.onlyAvailable && !STATE.districtFilter && !STATE.priceFilter && !STATE.tagFilter && !STATE.aiFilteredCodes,
-        activeCls: "active",
-        onClick: () => {
-          STATE.onlyAvailable = false;
-          STATE.districtFilter = "";
-          STATE.priceFilter = "";
-          STATE.tagFilter = "";
-          STATE.aiFilteredCodes = null;
-          const bar = el("aiMapFilterBar");
-          if (bar) bar.classList.add("hidden");
+          STATE.lockedOnly = !STATE.lockedOnly;
+          if (STATE.lockedOnly) STATE.onlyAvailable = false;
           buildFilterChips();
           applyFilters(true);
         }
+      });
+    }
+    defs.push({
+      label: "📋 Tất cả",
+      isActive: !STATE.onlyAvailable && !STATE.lockedOnly && !STATE.districtFilter && !STATE.priceFilter && !STATE.tagFilter && !STATE.aiFilteredCodes,
+      activeCls: "active",
+      onClick: () => {
+        STATE.onlyAvailable = false;
+        STATE.lockedOnly = false;
+        STATE.districtFilter = "";
+        STATE.priceFilter = "";
+        STATE.tagFilter = "";
+        STATE.aiFilteredCodes = null;
+        const bar = el("aiMapFilterBar");
+        if (bar) bar.classList.add("hidden");
+        buildFilterChips();
+        applyFilters(true);
       }
-    );
+    });
 
     STATE.districts.forEach((dist) => {
       defs.push({
@@ -1042,7 +1060,12 @@
     if (STATE.aiFilteredCodes && STATE.aiFilteredCodes.size > 0) {
       if (!STATE.aiFilteredCodes.has(room.ma_phong)) return false;
     }
-    if (STATE.onlyAvailable && room.tinh_trang_phong === "Da_thue") return false;
+    if (STATE.lockedOnly) {
+      if (room.tinh_trang_phong !== "Da_lock") return false;
+    } else if (STATE.onlyAvailable) {
+      if (room.tinh_trang_phong === "Da_thue") return false;
+      if (room.tinh_trang_phong === "Da_lock" && room.ma_phong !== STATE.selectedCode) return false;
+    }
     if (STATE.districtFilter && room.quan !== STATE.districtFilter) return false;
 
     if (STATE.priceFilter) {
@@ -1105,7 +1128,8 @@
       const isMissing = room.geo_precision === "missing_address";
       const missingCls = isMissing ? " pin-missing" : "";
       const rawPin = room.gia_pin || room.ma_phong;
-      const pinLabel = isMissing ? `❓ ${rawPin}` : rawPin;
+      const lockPrefix = room.tinh_trang_phong === "Da_lock" ? "🔒 " : "";
+      const pinLabel = isMissing ? `❓ ${lockPrefix}${rawPin}` : `${lockPrefix}${rawPin}`;
       const icon = L.divIcon({
         className: "price-pin-wrapper",
         html: `<div class="price-pin ${meta.pinCls}${missingCls}${selectedCls}">${escapeHtml(pinLabel)}</div>`,
@@ -1167,6 +1191,25 @@
     document.querySelectorAll("#statusSwitchRow .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.status === room.tinh_trang_phong);
     });
+
+    const lockBanner = el("lockedInfoBanner");
+    if (lockBanner) {
+      const isLocked = room.tinh_trang_phong === "Da_lock";
+      lockBanner.classList.toggle("hidden", !isLocked);
+      if (isLocked) {
+        el("lockedBannerNote").textContent = room.ghi_chu_lock || "Đã khóa giữ phòng trên bản đồ";
+        el("lockedBannerTime").textContent = room.thoi_gian_lock || "";
+      }
+      const unlockBtn = el("unlockRoomBtn");
+      if (unlockBtn) unlockBtn.classList.toggle("hidden", STATE.isStandalone || STATE.usingSnapshot);
+    }
+    const openLockBtn = el("openLockModalBtn");
+    if (openLockBtn) {
+      openLockBtn.textContent =
+        room.tinh_trang_phong === "Da_lock"
+          ? "✏️ Sửa ghi chú / Báo Lock lại"
+          : "🔒 Báo Lock & Khóa phòng đã chốt";
+    }
 
     const photos = room.photo_urls || [];
     const photoSection = el("photoSection");
@@ -1258,7 +1301,7 @@
   function closeRoomSheet() {
     el("roomSheet").classList.add("hidden");
     STATE.selectedCode = null;
-    renderMarkers(false);
+    applyFilters(false);
   }
 
   function renderDrawerList() {
@@ -1351,34 +1394,116 @@
     }
   }
 
-  async function updateRoomStatus(code, newStatus) {
-    if (STATE.isStandalone || STATE.usingSnapshot) return;
+  function formatNowLockTimestamp() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())} ${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+  }
+
+  function buildLockReportText(room, noteOverride, timeOverride) {
+    const note =
+      String(noteOverride !== undefined ? noteOverride : room.ghi_chu_lock || "").trim() ||
+      "Đã nhận cọc giữ phòng";
+    const ts = String(timeOverride || room.thoi_gian_lock || formatNowLockTimestamp()).trim();
+    const lines = [
+      `🔒 BÁO LOCK PHÒNG — ${room.ma_phong}`,
+      `📍 Đ/c: ${room.dia_chi_goc || room.ten_duong || room.quan || ""}`,
+      `💰 Giá: ${room.gia_hien_thi || "Liên hệ"}`
+    ];
+    if (room.dien_tich) lines.push(`📐 Diện tích: ${room.dien_tich}`);
+    lines.push(`📝 Trạng thái: ${note}`);
+    if (room.lien_he_sale) lines.push(`👤 Sale chốt: ${room.lien_he_sale}`);
+    lines.push(`⏰ Thời gian lock: ${ts}`);
+    return lines.join("\n");
+  }
+
+  function refreshLockModalPreview(room) {
+    const input = el("lockNoteInput");
+    const preview = el("lockMsgPreview");
+    if (!room || !preview) return;
+    const note = input ? input.value.trim() : "";
+    preview.textContent = buildLockReportText(room, note, formatNowLockTimestamp());
+    document.querySelectorAll(".lock-preset-chip").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.note === note);
+    });
+  }
+
+  function openLockRoomModal(room) {
+    if (!room) return;
+    el("lockModalCode").textContent = room.ma_phong;
+    const input = el("lockNoteInput");
+    if (input) {
+      input.value = room.ghi_chu_lock || "Đã nhận cọc giữ phòng";
+    }
+    refreshLockModalPreview(room);
+    el("lockRoomModal").classList.remove("hidden");
+  }
+
+  function closeLockRoomModal() {
+    const modal = el("lockRoomModal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  async function updateRoomStatus(code, newStatus, extra = {}) {
+    if (STATE.isStandalone || STATE.usingSnapshot) return false;
     const target = STATE.rooms.find((r) => r.ma_phong === code);
+    const isLock = newStatus === "Da_lock";
+    const lockNote = isLock ? String(extra.ghi_chu_lock || "").trim() : "";
+    const lockTime = isLock ? String(extra.thoi_gian_lock || formatNowLockTimestamp()).trim() : "";
+
     if (STATE.isCloudMode) {
-      saveMobileEdit(code, { tinh_trang_phong: newStatus });
-      if (target) target.tinh_trang_phong = newStatus;
+      saveMobileEdit(code, {
+        tinh_trang_phong: newStatus,
+        ghi_chu_lock: lockNote,
+        thoi_gian_lock: lockTime
+      });
+      if (target) {
+        target.tinh_trang_phong = newStatus;
+        target.ghi_chu_lock = lockNote;
+        target.thoi_gian_lock = lockTime;
+      }
+      buildFilterChips();
       applyFilters(false);
       if (target) openRoomSheet(target, false);
-      showToast(`📱 Đã lưu trạng thái phòng ${code} trên điện thoại`);
-      return;
+      showToast(
+        isLock
+          ? `🔒 Đã LOCK phòng ${code} trên điện thoại!`
+          : `📱 Đã lưu trạng thái phòng ${code} trên điện thoại`
+      );
+      return true;
     }
     try {
       const res = await apiFetch(`/api/rooms/${encodeURIComponent(code)}/status`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tinh_trang_phong: newStatus })
+        body: JSON.stringify({
+          tinh_trang_phong: newStatus,
+          ghi_chu_lock: lockNote,
+          thoi_gian_lock: lockTime
+        })
       });
       const json = await res.json();
       if (!res.ok || !json.ok) {
         showToast(json.error || "Không cập nhật được trạng thái");
-        return;
+        return false;
       }
-      if (target) target.tinh_trang_phong = newStatus;
+      if (target) {
+        target.tinh_trang_phong = newStatus;
+        target.ghi_chu_lock = json.ghi_chu_lock || "";
+        target.thoi_gian_lock = json.thoi_gian_lock || "";
+      }
+      buildFilterChips();
       applyFilters(false);
       if (target) openRoomSheet(target, false);
-      showToast(`Đã cập nhật trạng thái phòng ${code}`);
+      showToast(
+        isLock
+          ? `🔒 Đã LOCK phòng ${code} & đồng bộ Excel!`
+          : `Đã cập nhật trạng thái phòng ${code}`
+      );
+      return true;
     } catch (_e) {
       showToast("Không cập nhật được (hãy kiểm tra kết nối máy tính)");
+      return false;
     }
   }
 
@@ -1650,9 +1775,120 @@
     document.querySelectorAll("#statusSwitchRow .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (!STATE.selectedCode) return;
+        if (btn.dataset.status === "Da_lock") {
+          const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+          if (room) openLockRoomModal(room);
+          return;
+        }
         updateRoomStatus(STATE.selectedCode, btn.dataset.status);
       });
     });
+
+    const openLockBtn = el("openLockModalBtn");
+    if (openLockBtn) {
+      openLockBtn.addEventListener("click", () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (room) openLockRoomModal(room);
+      });
+    }
+
+    const closeLockBtn = el("closeLockModalBtn");
+    if (closeLockBtn) closeLockBtn.addEventListener("click", closeLockRoomModal);
+    const cancelLockBtn = el("cancelLockModalBtn");
+    if (cancelLockBtn) cancelLockBtn.addEventListener("click", closeLockRoomModal);
+    const lockModal = el("lockRoomModal");
+    if (lockModal) {
+      lockModal.addEventListener("click", (ev) => {
+        if (ev.target === lockModal) closeLockRoomModal();
+      });
+    }
+
+    const lockNoteInput = el("lockNoteInput");
+    if (lockNoteInput) {
+      lockNoteInput.addEventListener("input", () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (room) refreshLockModalPreview(room);
+      });
+    }
+
+    document.querySelectorAll(".lock-preset-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        if (lockNoteInput) lockNoteInput.value = chip.dataset.note || "";
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (room) refreshLockModalPreview(room);
+      });
+    });
+
+    const confirmLockBtn = el("confirmLockAndCopyBtn");
+    if (confirmLockBtn) {
+      confirmLockBtn.addEventListener("click", async () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (!room) return;
+        const note = (el("lockNoteInput") && el("lockNoteInput").value.trim()) || "Đã nhận cọc giữ phòng";
+        const ts = formatNowLockTimestamp();
+        const msg = buildLockReportText(room, note, ts);
+        confirmLockBtn.disabled = true;
+        try {
+          const ok = await updateRoomStatus(room.ma_phong, "Da_lock", {
+            ghi_chu_lock: note,
+            thoi_gian_lock: ts
+          });
+          if (!ok) return;
+          closeLockRoomModal();
+          await copyText(msg, `🔒 Đã LOCK ${room.ma_phong} & Copy tin Báo Lock! Dán gửi Zalo ngay.`);
+        } finally {
+          confirmLockBtn.disabled = false;
+        }
+      });
+    }
+
+    const shareLockZaloBtn = el("shareLockZaloBtn");
+    if (shareLockZaloBtn) {
+      shareLockZaloBtn.addEventListener("click", async () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (!room) return;
+        const note = (el("lockNoteInput") && el("lockNoteInput").value.trim()) || "Đã nhận cọc giữ phòng";
+        const ts = formatNowLockTimestamp();
+        const msg = buildLockReportText(room, note, ts);
+        shareLockZaloBtn.disabled = true;
+        try {
+          const ok = await updateRoomStatus(room.ma_phong, "Da_lock", {
+            ghi_chu_lock: note,
+            thoi_gian_lock: ts
+          });
+          if (!ok) return;
+          closeLockRoomModal();
+          if (navigator.share) {
+            try {
+              await navigator.share({ title: `Báo Lock ${room.ma_phong}`, text: msg });
+              showToast(`🔒 Đã LOCK & chia sẻ tin Báo Lock ${room.ma_phong}!`);
+              return;
+            } catch (_shareErr) {}
+          }
+          await copyText(msg, `🔒 Đã LOCK ${room.ma_phong} & Copy tin Báo Lock! Dán gửi Zalo ngay.`);
+        } finally {
+          shareLockZaloBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyLockAgainBtn = el("copyLockMsgAgainBtn");
+    if (copyLockAgainBtn) {
+      copyLockAgainBtn.addEventListener("click", () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (room) copyText(buildLockReportText(room), `📋 Đã copy tin Báo Lock phòng ${room.ma_phong}!`);
+      });
+    }
+
+    const unlockRoomBtn = el("unlockRoomBtn");
+    if (unlockRoomBtn) {
+      unlockRoomBtn.addEventListener("click", async () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (!room) return;
+        const ok = await updateRoomStatus(room.ma_phong, "Con_phong");
+        if (ok) showToast(`🔓 Đã mở khóa phòng ${room.ma_phong} về Còn trống!`);
+      });
+    }
 
     const delRoomMapBtn = el("deleteRoomMapBtn");
     if (delRoomMapBtn) {
@@ -2210,11 +2446,13 @@
     ];
     const requestedFeatures = featureRules.filter((f) => f.patterns.some((p) => nq.includes(p)));
     const wantAvailableOnly = /\b(con trong|o lien|o ngay|vao o)\b/.test(nq);
+    const wantLocked = /\b(lock|da chot)\b/.test(nq);
 
     const scored = [];
     for (const r of rooms) {
       const statusNorm = _normChatText(r.tinh_trang_phong || "");
       if (statusNorm.includes("da thue") || statusNorm.includes("het phong")) continue;
+      if (!wantLocked && statusNorm.includes("da lock")) continue;
       if (wantAvailableOnly && statusNorm.includes("sap trong")) continue;
 
       const roomBlob = _normChatText(
