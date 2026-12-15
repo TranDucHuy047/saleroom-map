@@ -911,15 +911,30 @@
     const editLandlord = el("editLandlordBtn");
     if (editLandlord) editLandlord.classList.toggle("hidden", readOnly);
     el("statusSwitchRow").classList.toggle("hidden", readOnly);
+    const delMapBtn = el("deleteRoomMapBtn");
+    if (delMapBtn) delMapBtn.classList.toggle("hidden", readOnly || STATE.isCloudMode);
     el("refreshBtn").classList.toggle("hidden", STATE.isStandalone);
     updateLockPinButtonVisibility();
     updateAiModeBadge();
+
+    if (STATE.aiFilteredCodes && STATE.aiFilteredCodes.size > 0) {
+      const existingCodes = new Set(STATE.rooms.map((r) => r.ma_phong));
+      for (const c of Array.from(STATE.aiFilteredCodes)) {
+        if (!existingCodes.has(c)) STATE.aiFilteredCodes.delete(c);
+      }
+      if (STATE.aiFilteredCodes.size === 0) {
+        STATE.aiFilteredCodes = null;
+        const bar = el("aiMapFilterBar");
+        if (bar) bar.classList.add("hidden");
+      }
+    }
 
     buildFilterChips();
     applyFilters(fitToPins);
     if (STATE.selectedCode) {
       const still = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
       if (still) openRoomSheet(still, false);
+      else closeRoomSheet();
     }
   }
 
@@ -1638,6 +1653,38 @@
         updateRoomStatus(STATE.selectedCode, btn.dataset.status);
       });
     });
+
+    const delRoomMapBtn = el("deleteRoomMapBtn");
+    if (delRoomMapBtn) {
+      delRoomMapBtn.addEventListener("click", async () => {
+        const room = STATE.rooms.find((r) => r.ma_phong === STATE.selectedCode);
+        if (!room || STATE.isStandalone || STATE.usingSnapshot || STATE.isCloudMode) return;
+        const okConfirm = window.confirm(
+          `Xóa vĩnh viễn phòng ${room.ma_phong} (${room.dia_chi_goc || room.ten_duong || ""}) khỏi file Excel & Bản đồ?`
+        );
+        if (!okConfirm) return;
+        delRoomMapBtn.disabled = true;
+        try {
+          const res = await apiFetch(`/api/rooms/${encodeURIComponent(room.ma_phong)}/delete`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ delete_media: true })
+          });
+          const json = await res.json();
+          if (!res.ok || !json.ok) {
+            showToast(json.error || "Không xóa được phòng.");
+            return;
+          }
+          closeRoomSheet();
+          await loadData(false);
+          showToast(`🗑️ Đã xóa phòng ${room.ma_phong} khỏi Kho & Bản đồ!`);
+        } catch (_err) {
+          showToast("Lỗi kết nối máy chủ khi xóa phòng");
+        } finally {
+          delRoomMapBtn.disabled = false;
+        }
+      });
+    }
 
     el("lightboxClose").addEventListener("click", () => el("lightbox").classList.add("hidden"));
     el("lightboxPrev").addEventListener("click", () => {
@@ -2556,6 +2603,12 @@
           }).catch(() => {});
         }
         loadData(false, { manualRefresh: false });
+      }
+    });
+
+    window.addEventListener("message", (ev) => {
+      if (ev && ev.data && ev.data.type === "salemap_reload") {
+        loadData(false);
       }
     });
   });
